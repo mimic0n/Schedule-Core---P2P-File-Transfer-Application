@@ -1,0 +1,43 @@
+# Rust / Cargo build outputs (Cargo.lock IS intentionally tracked per SPEC §9.7)
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+*.dSYM/
+
+# Leptos / Trunk / WASM build outputs
+/src-ui/dist/
+/src-ui/.stage/
+/src-ui/pkg/
+
+# Tauri v2 generated artifacts & bundles
+/src-tauri/gen/schemas/
+/src-tauri/WixTools/
+/src-tauri/nsis/
+
+# Local runtime data, encrypted databases, secret files, partial transfers & logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.enc
+.rustp2p-*.part
+*.part
+*.log
+logs/
+
+# Environment & local overrides
+.env
+.env.*
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+/Plan

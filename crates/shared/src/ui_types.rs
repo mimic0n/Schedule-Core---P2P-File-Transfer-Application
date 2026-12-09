@@ -1,0 +1,252 @@
+//! Shared IPC data types serialized as JSON between `src-tauri` and `src-ui`
+//! (SPEC §11.1–§11.3).
+
+use serde::{Deserialize, Serialize};
+
+use crate::hlc::Hlc;
+use crate::limits::{
+    DEFAULT_AUTO_ACCEPT_MAX_BYTES, DEFAULT_MAX_CONCURRENT_TRANSFERS, DEFAULT_MAX_FILE_SIZE_BYTES,
+};
+
+/// Stable error codes returned to the UI for i18n mapping (SPEC §11.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    InvalidInput,
+    InvalidTicket,
+    PeerNotFound,
+    PeerOffline,
+    TransferNotFound,
+    FileNotFound,
+    InsufficientDiskSpace,
+    FileTooLarge,
+    PermissionDenied,
+    StorageError,
+    NetworkError,
+    InternalError,
+}
+
+/// Structured IPC error returned by all Tauri commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl UiError {
+    #[must_use]
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// Local node identity shown in the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityInfo {
+    /// Hex-encoded 32-byte `EndpointId`.
+    pub peer_id: String,
+    pub display_name: String,
+}
+
+/// Connection path status of a contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerStatus {
+    Direct,
+    Relay,
+    Lan,
+    Offline,
+}
+
+/// Contact verification state (SPEC §9.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustLevel {
+    Unverified,
+    Verified,
+}
+
+/// Contact record rendered in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactInfo {
+    pub peer_id: String,
+    pub display_name: String,
+    pub trust: TrustLevel,
+    pub status: PeerStatus,
+    pub auto_accept_files: bool,
+    pub unread_count: u32,
+    pub last_seen_ms: Option<u64>,
+}
+
+/// Options when generating a pairing ticket (SPEC §9.2, §18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketOptions {
+    /// If `false` (default, safest), ticket contains only `EndpointId` + relay info.
+    pub include_direct_addrs: bool,
+    /// Ticket validity duration in hours (default 24).
+    pub expires_in_hours: u32,
+}
+
+impl Default for TicketOptions {
+    fn default() -> Self {
+        Self {
+            include_direct_addrs: false,
+            expires_in_hours: 24,
+        }
+    }
+}
+
+/// Generated pairing ticket string and backend-rendered QR SVG.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketInfo {
+    pub ticket: String,
+    pub qr_svg: String,
+    pub expires_at_ms: u64,
+}
+
+/// Incoming pairing request awaiting user approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingRequestInfo {
+    pub request_id: String,
+    pub peer_id: String,
+    pub short_id: String,
+    pub display_name: String,
+}
+
+/// Safety Number and QR SVG for a contact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyNumberInfo {
+    pub formatted: String,
+    pub qr_payload: String,
+    pub qr_svg: String,
+}
+
+/// Delivery lifecycle state of a chat message (SPEC §8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStatus {
+    Pending,
+    Sent,
+    Delivered,
+    Read,
+    Failed,
+}
+
+/// Chat message view model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageInfo {
+    pub msg_id: String,
+    pub peer_id: String,
+    pub from_me: bool,
+    pub seq: u64,
+    pub hlc: Hlc,
+    pub body: String,
+    pub reply_to: Option<String>,
+    pub status: MessageStatus,
+    pub created_at_ms: u64,
+}
+
+/// File transfer state machine (SPEC §8.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+    Preparing,
+    Offered,
+    Rejected,
+    Accepted,
+    Transferring,
+    Paused,
+    Verifying,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// File transfer view model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferInfo {
+    pub transfer_id: String,
+    pub peer_id: String,
+    pub outgoing: bool,
+    pub file_name: String,
+    pub size: u64,
+    pub state: TransferState,
+    pub bytes_done: u64,
+    pub local_path: Option<String>,
+    pub error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Throttled transfer progress event payload (max 10 Hz per transfer, SPEC §8.7).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransferProgress {
+    pub transfer_id: String,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: f64,
+    pub eta_secs: Option<u64>,
+}
+
+/// Supported UI languages (SPEC §12.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Vi,
+    En,
+}
+
+/// Application settings persisted in SQLite `settings` table (SPEC §13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub download_dir: String,
+    pub mdns_enabled: bool,
+    pub max_file_size_bytes: u64,
+    pub max_concurrent_transfers: usize,
+    pub auto_accept_max_bytes: u64,
+    pub orphan_part_retention_days: u32,
+    pub custom_relay_url: Option<String>,
+    pub language: Language,
+    pub minimize_to_tray: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            download_dir: String::new(),
+            mdns_enabled: true,
+            max_file_size_bytes: DEFAULT_MAX_FILE_SIZE_BYTES,
+            max_concurrent_transfers: DEFAULT_MAX_CONCURRENT_TRANSFERS,
+            auto_accept_max_bytes: DEFAULT_AUTO_ACCEPT_MAX_BYTES,
+            orphan_part_retention_days: 7,
+            custom_relay_url: None,
+            language: Language::Vi,
+            minimize_to_tray: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_and_ui_error_json_round_trip() {
+        let settings = Settings::default();
+        let json = serde_json::to_string(&settings).expect("serialize settings");
+        let parsed: Settings = serde_json::from_str(&json).expect("deserialize settings");
+        assert_eq!(parsed, settings);
+        assert!(parsed.mdns_enabled);
+        assert_eq!(parsed.language, Language::Vi);
+
+        let err = UiError::new(ErrorCode::InsufficientDiskSpace, "Not enough space");
+        let json = serde_json::to_string(&err).expect("serialize error");
+        assert!(json.contains("INSUFFICIENT_DISK_SPACE"));
+        let parsed_err: UiError = serde_json::from_str(&json).expect("deserialize error");
+        assert_eq!(parsed_err, err);
+    }
+}

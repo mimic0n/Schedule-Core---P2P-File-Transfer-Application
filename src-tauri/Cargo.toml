@@ -1,0 +1,10 @@
+[package]
+name = "rustp2p-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+p2p-core.workspace = true
+shared.workspace = true
