@@ -1,0 +1,189 @@
+//! File transfer tray showing progress %, EMA speed, ETA, and controls (SPEC §8.7, §12.1).
+
+#![cfg(target_arch = "wasm32")]
+
+use leptos::prelude::*;
+use shared::ui_types::TransferState;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::format::{format_bytes, format_eta, format_speed, progress_percent};
+use crate::ipc;
+use crate::state::AppUiState;
+
+#[component]
+pub fn TransferTray() -> impl IntoView {
+    let state = expect_context::<AppUiState>();
+
+    let visible_transfers = Memo::new(move |_| {
+        let selected = state.selected_peer.get();
+        let all = state.transfers.get();
+        match selected {
+            Some(pid) => all.into_iter().filter(|t| t.peer_id == pid).collect(),
+            None => all,
+        }
+    });
+
+    view! {
+        <Show when=move || !visible_transfers.get().is_empty()>
+            <section class="transfer-tray" aria-label="File Transfers">
+                <div class="transfer-tray-title">
+                    {move || state.locale().strings().transfers_heading}
+                </div>
+                <For
+                    each=move || visible_transfers.get()
+                    key=|t| (t.transfer_id.clone(), t.state, t.bytes_done, t.error.clone())
+                    children=move |tr| {
+                        let tid_pause = tr.transfer_id.clone();
+                        let tid_resume = tr.transfer_id.clone();
+                        let tid_cancel = tr.transfer_id.clone();
+                        let tid_open = tr.transfer_id.clone();
+                        let tid_speed = tr.transfer_id.clone();
+                        let pct = progress_percent(tr.bytes_done, tr.size);
+                        let tr_state = tr.state;
+                        let error_msg = tr.error.clone();
+                        let size_str = format!(
+                            "{} / {}",
+                            format_bytes(tr.bytes_done),
+                            format_bytes(tr.size)
+                        );
+                        let width_style = format!("width: {pct}%;");
+
+                        view! {
+                            <div class="transfer-row">
+                                <div class="transfer-top">
+                                    <span class="transfer-name">{tr.file_name}</span>
+                                    <span class="badge">
+                                        {move || state.locale().transfer_state_label(tr_state)}
+                                        " (" {pct} "%)"
+                                    </span>
+                                </div>
+                                <div class="transfer-stats">
+                                    <span>{size_str}</span>
+                                    {move || {
+                                        if tr_state == TransferState::Transferring {
+                                            let speeds = state.transfer_speeds.get();
+                                            if let Some(live) = speeds.get(&tid_speed) {
+                                                view! {
+                                                    <span>
+                                                        {format_speed(live.speed_bytes_per_sec)}
+                                                        " · ETA "
+                                                        {format_eta(live.eta_secs)}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! { <span></span> }.into_any()
+                                            }
+                                        } else {
+                                            view! { <span></span> }.into_any()
+                                        }
+                                    }}
+                                    {move || {
+                                        if let Some(ref e) = error_msg {
+                                            view! { <span class="warn-text">{e.clone()}</span> }.into_any()
+                                        } else {
+                                            view! { <span></span> }.into_any()
+                                        }
+                                    }}
+                                </div>
+                                <div class="progress-track">
+                                    <div class="progress-fill" style=width_style></div>
+                                </div>
+                                <div class="transfer-actions">
+                                    {matches!(
+                                        tr_state,
+                                        TransferState::Transferring
+                                            | TransferState::Accepted
+                                            | TransferState::Offered
+                                    )
+                                    .then(|| {
+                                        view! {
+                                            <button
+                                                class="btn small"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    let tid = tid_pause.clone();
+                                                    spawn_local(async move {
+                                                        if let Err(err) = ipc::pause_transfer(tid).await {
+                                                            state.show_error(err);
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                {move || state.locale().strings().btn_pause}
+                                            </button>
+                                        }
+                                    })}
+                                    {matches!(
+                                        tr_state,
+                                        TransferState::Paused | TransferState::Failed
+                                    )
+                                    .then(|| {
+                                        view! {
+                                            <button
+                                                class="btn small primary"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    let tid = tid_resume.clone();
+                                                    spawn_local(async move {
+                                                        if let Err(err) = ipc::resume_transfer(tid).await {
+                                                            state.show_error(err);
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                {move || state.locale().strings().btn_resume}
+                                            </button>
+                                        }
+                                    })}
+                                    {(!matches!(
+                                        tr_state,
+                                        TransferState::Completed
+                                            | TransferState::Cancelled
+                                            | TransferState::Rejected
+                                    ))
+                                    .then(|| {
+                                        view! {
+                                            <button
+                                                class="btn small danger"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    let tid = tid_cancel.clone();
+                                                    spawn_local(async move {
+                                                        if let Err(err) = ipc::cancel_transfer(tid).await {
+                                                            state.show_error(err);
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                {move || state.locale().strings().btn_cancel}
+                                            </button>
+                                        }
+                                    })}
+                                    {(tr_state == TransferState::Completed).then(|| {
+                                        view! {
+                                            <button
+                                                class="btn small primary"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    let tid = tid_open.clone();
+                                                    spawn_local(async move {
+                                                        if let Err(err) = ipc::open_transfer_folder(tid).await {
+                                                            state.show_error(err);
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                {move || state.locale().strings().btn_open_folder}
+                                            </button>
+                                        }
+                                    })}
+                                </div>
+                            </div>
+                        }
+                    }
+                />
+            </section>
+        </Show>
+    }
+}

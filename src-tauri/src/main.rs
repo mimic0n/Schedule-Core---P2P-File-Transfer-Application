@@ -1,8 +1,7 @@
-//! Tauri v2 desktop backend shell for RustP2P.
-//!
-//! Full Tauri integration is implemented in Phase 6.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+//! Desktop binary entry point for RustP2P (Tauri v2).
 
 fn main() {
-    let _protocol_version = p2p_core::shared::limits::PROTOCOL_VERSION;
-    let _alpn = shared::limits::ALPN;
+    rustp2p_desktop_lib::run();
 }

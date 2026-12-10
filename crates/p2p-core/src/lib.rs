@@ -1180,7 +1180,7 @@ async fn handle_incoming_file_offer(inner: Arc<NodeInner>, peer_id: PeerId, offe
 
     let clean_name = sanitize_filename(&offer.file_name);
     let now = now_unix_ms();
-    let rec = TransferRecord {
+    let mut rec = TransferRecord {
         transfer_id: offer.transfer_id,
         peer_id,
         outgoing: false,
@@ -1196,6 +1196,57 @@ async fn handle_incoming_file_offer(inner: Arc<NodeInner>, peer_id: PeerId, offe
         created_at_ms: now,
         updated_at_ms: now,
     };
+
+    // Auto-accept policy (SPEC §8.4, DECISIONS.md §2):
+    // Verified peer with `auto_accept_files` enabled and size within `auto_accept_max_bytes`
+    // (`0` = unlimited).
+    let auto_accept = match inner.store.get_contact(peer_id).await {
+        Ok(Some(contact)) => {
+            contact.trust == TrustLevel::Verified
+                && contact.auto_accept_files
+                && (settings.auto_accept_max_bytes == 0
+                    || offer.size <= settings.auto_accept_max_bytes)
+        }
+        _ => false,
+    };
+
+    if auto_accept {
+        let download_dir = if settings.download_dir.is_empty() {
+            std::env::temp_dir().join("rustp2p-downloads")
+        } else {
+            PathBuf::from(&settings.download_dir)
+        };
+        if std::fs::create_dir_all(&download_dir).is_ok() {
+            rec.local_path = Some(download_dir.to_string_lossy().into_owned());
+            rec.state = TransferState::Accepted;
+            if let Err(err) = inner.store.upsert_transfer(rec.clone()).await {
+                tracing::error!(error = %err, "failed to persist auto-accepted FileOffer");
+                return;
+            }
+            let handle = {
+                let guard = inner.sessions.lock().await;
+                guard.get(&peer_id).cloned()
+            };
+            if let Some(h) = handle {
+                let _ = h
+                    .send_control(ControlMsg::FileDecision(FileDecision::Accept {
+                        transfer_id: offer.transfer_id,
+                        have_blocks: Vec::new(),
+                    }))
+                    .await;
+            }
+            emit_transfer_state(
+                &inner,
+                offer.transfer_id,
+                peer_id,
+                TransferState::Accepted,
+                None,
+            )
+            .await;
+            return;
+        }
+    }
+
     if let Err(err) = inner.store.upsert_transfer(rec.clone()).await {
         tracing::error!(error = %err, "failed to persist incoming FileOffer");
         return;

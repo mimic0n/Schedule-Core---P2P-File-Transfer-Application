@@ -36,8 +36,9 @@ pub const MAX_HAVE_BLOCKS_RANGES: usize = 16_384;
 /// Default maximum concurrent file transfers per peer.
 pub const DEFAULT_MAX_CONCURRENT_TRANSFERS: usize = 3;
 
-/// Default auto-accept file size threshold when auto-accept is enabled for a peer (50 MiB).
-pub const DEFAULT_AUTO_ACCEPT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+/// Default auto-accept file size threshold when auto-accept is enabled for a `Verified` peer.
+/// `0` means unlimited (per DECISIONS.md §2; free disk space is still checked).
+pub const DEFAULT_AUTO_ACCEPT_MAX_BYTES: u64 = 0;
 
 /// Default maximum accepted file size (50 GiB).
 pub const DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 50 * 1024 * 1024 * 1024;

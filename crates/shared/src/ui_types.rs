@@ -52,7 +52,7 @@ pub struct IdentityInfo {
 }
 
 /// Connection path status of a contact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PeerStatus {
     Direct,
@@ -62,7 +62,7 @@ pub enum PeerStatus {
 }
 
 /// Contact verification state (SPEC §9.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustLevel {
     Unverified,
@@ -125,7 +125,7 @@ pub struct SafetyNumberInfo {
 }
 
 /// Delivery lifecycle state of a chat message (SPEC §8.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageStatus {
     Pending,
@@ -150,7 +150,7 @@ pub struct MessageInfo {
 }
 
 /// File transfer state machine (SPEC §8.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransferState {
     Preparing,
@@ -191,11 +191,60 @@ pub struct TransferProgress {
     pub eta_secs: Option<u64>,
 }
 
-/// Supported UI languages (SPEC §12.3).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Optional filter for `list_transfers` IPC command (SPEC §11.1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferFilter {
+    /// If set, only return transfers for this hex-encoded `PeerId`.
+    pub peer_id: Option<String>,
+    /// If `Some(true)`, only return non-terminal transfers.
+    pub active_only: Option<bool>,
+    /// If set, only return transfers currently in this state.
+    pub state: Option<TransferState>,
+}
+
+/// Canonical Tauri backend → UI event names (SPEC §11.2).
+pub mod event_names {
+    pub const PEER_STATUS_CHANGED: &str = "peer_status_changed";
+    pub const PAIRING_REQUEST: &str = "pairing_request";
+    pub const MESSAGE_RECEIVED: &str = "message_received";
+    pub const MESSAGE_STATUS_CHANGED: &str = "message_status_changed";
+    pub const TRANSFER_OFFER_RECEIVED: &str = "transfer_offer_received";
+    pub const TRANSFER_PROGRESS: &str = "transfer_progress";
+    pub const TRANSFER_STATE_CHANGED: &str = "transfer_state_changed";
+    pub const APP_ERROR: &str = "app_error";
+}
+
+/// Payload for `peer_status_changed` event (SPEC §11.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerStatusChangedEvent {
+    pub peer_id: String,
+    pub status: PeerStatus,
+}
+
+/// Payload for `message_status_changed` event (SPEC §11.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageStatusChangedEvent {
+    pub peer_id: String,
+    pub msg_id: String,
+    pub status: MessageStatus,
+}
+
+/// Payload for `transfer_state_changed` event (SPEC §11.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferStateChangedEvent {
+    pub transfer_id: String,
+    pub peer_id: String,
+    pub state: TransferState,
+    pub error: Option<String>,
+}
+
+/// Supported UI languages (SPEC §12.3, DECISIONS.md §2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
+    /// Follow the operating system locale (`vi*` → Vietnamese, otherwise English).
     #[default]
+    System,
     Vi,
     En,
 }
@@ -224,7 +273,7 @@ impl Default for Settings {
             auto_accept_max_bytes: DEFAULT_AUTO_ACCEPT_MAX_BYTES,
             orphan_part_retention_days: 7,
             custom_relay_url: None,
-            language: Language::Vi,
+            language: Language::System,
             minimize_to_tray: true,
         }
     }
@@ -241,7 +290,8 @@ mod tests {
         let parsed: Settings = serde_json::from_str(&json).expect("deserialize settings");
         assert_eq!(parsed, settings);
         assert!(parsed.mdns_enabled);
-        assert_eq!(parsed.language, Language::Vi);
+        assert_eq!(parsed.language, Language::System);
+        assert_eq!(parsed.auto_accept_max_bytes, 0);
 
         let err = UiError::new(ErrorCode::InsufficientDiskSpace, "Not enough space");
         let json = serde_json::to_string(&err).expect("serialize error");

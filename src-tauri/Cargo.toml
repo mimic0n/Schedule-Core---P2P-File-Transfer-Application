@@ -5,6 +5,24 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "rustp2p_desktop_lib"
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
 [dependencies]
 p2p-core.workspace = true
 shared.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { workspace = true, features = ["tray-icon"] }
+tauri-plugin-dialog.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

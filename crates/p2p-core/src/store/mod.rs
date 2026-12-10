@@ -3,6 +3,7 @@
 //!
 //! All SQL queries are encapsulated inside this module.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -804,6 +805,32 @@ impl Store {
                 }
             }
             out.reverse();
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Returns the number of unread incoming (`from_me = 0`, `status < Read`) messages
+    /// grouped by `peer_id` for contact sidebar badges (SPEC §12.1).
+    pub async fn count_unread_by_peer(&self) -> Result<HashMap<PeerId, u32>, StoreError> {
+        self.with_conn(move |conn| {
+            let read_val = msg_status_to_i64(MessageStatus::Read);
+            let mut stmt = conn.prepare(
+                "SELECT peer_id, COUNT(*)
+                 FROM messages
+                 WHERE from_me = 0 AND status < ?1
+                 GROUP BY peer_id",
+            )?;
+            let rows = stmt.query_map(params![read_val], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            let mut out = HashMap::new();
+            for item in rows {
+                let (raw_peer, count) = item?;
+                let peer_id = slice_to_fixed::<32>(&raw_peer, "messages.peer_id")?;
+                let count_u32 = u32::try_from(count).unwrap_or(u32::MAX);
+                out.insert(peer_id, count_u32);
+            }
             Ok(out)
         })
         .await

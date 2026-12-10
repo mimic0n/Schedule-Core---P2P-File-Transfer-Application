@@ -239,9 +239,19 @@ impl fmt::Debug for LocalIdentity {
 }
 
 impl LocalIdentity {
-    /// Loads the Ed25519 identity from `store`, or generates and persists a new one on first run.
+    /// Loads the Ed25519 identity from `store` under the default keyring service,
+    /// or generates and persists a new one on first run.
     pub fn load_or_create(store: &dyn SecretStore) -> Result<Self, IdentityError> {
-        if let Some(raw) = store.get_secret(KEYRING_SERVICE, ACCOUNT_IDENTITY_SEED)? {
+        Self::load_or_create_with_service(store, KEYRING_SERVICE)
+    }
+
+    /// Loads or creates the Ed25519 identity under an explicit keyring `service`
+    /// namespace (useful for isolated multi-profile instances on one machine).
+    pub fn load_or_create_with_service(
+        store: &dyn SecretStore,
+        service: &str,
+    ) -> Result<Self, IdentityError> {
+        if let Some(raw) = store.get_secret(service, ACCOUNT_IDENTITY_SEED)? {
             let seed = parse_32_byte_key(&raw)?;
             let signing_key = SigningKey::from_bytes(&seed);
             tracing::info!(peer = %short_peer_id(&signing_key.verifying_key().to_bytes()), "loaded local identity");
@@ -250,7 +260,7 @@ impl LocalIdentity {
 
         let mut seed = Zeroizing::new([0u8; KEY_LEN]);
         rand::rng().fill_bytes(seed.as_mut());
-        store.set_secret(KEYRING_SERVICE, ACCOUNT_IDENTITY_SEED, seed.as_slice())?;
+        store.set_secret(service, ACCOUNT_IDENTITY_SEED, seed.as_slice())?;
         let signing_key = SigningKey::from_bytes(&seed);
         tracing::info!(peer = %short_peer_id(&signing_key.verifying_key().to_bytes()), "created new local identity");
         Ok(Self { signing_key })
@@ -280,13 +290,21 @@ impl LocalIdentity {
 pub fn load_or_create_db_key(
     store: &dyn SecretStore,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>, IdentityError> {
-    if let Some(raw) = store.get_secret(KEYRING_SERVICE, ACCOUNT_DB_KEY)? {
+    load_or_create_db_key_with_service(store, KEYRING_SERVICE)
+}
+
+/// Loads or creates the 32-byte SQLCipher DB key under an explicit keyring `service`.
+pub fn load_or_create_db_key_with_service(
+    store: &dyn SecretStore,
+    service: &str,
+) -> Result<Zeroizing<[u8; KEY_LEN]>, IdentityError> {
+    if let Some(raw) = store.get_secret(service, ACCOUNT_DB_KEY)? {
         return parse_32_byte_key(&raw);
     }
 
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
     rand::rng().fill_bytes(key.as_mut());
-    store.set_secret(KEYRING_SERVICE, ACCOUNT_DB_KEY, key.as_slice())?;
+    store.set_secret(service, ACCOUNT_DB_KEY, key.as_slice())?;
     Ok(key)
 }
 

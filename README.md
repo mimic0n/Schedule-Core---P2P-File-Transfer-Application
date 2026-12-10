@@ -1,79 +1,113 @@
-# RustP2P v2 — Ứng dụng Desktop P2P Nhắn tin & Truyền tệp lớn (WIP)
+# RustP2P v2 — Ứng dụng Desktop P2P Nhắn tin & Truyền tệp lớn
 
-> **Tài liệu tạm theo dõi tiến độ xây dựng hệ thống.**  
-> Nguồn đặc tả kỹ thuật: [Spec.md](Spec.md) · Nhật ký quyết định & phiên bản ghim: [DECISIONS.md](DECISIONS.md)
-
----
-
-## 1. Tổng quan
-**RustP2P** là ứng dụng desktop ngang hàng (P2P) viết bằng **Rust** (không viết JavaScript/TypeScript thủ công) hỗ trợ:
-- Nhắn tin 1-1 offline-first (outbox bền vững, HLC có kẹp độ lệch, `Delivered`/`Read` Ack, chống trùng).
-- Truyền tệp dung lượng lớn **Zero-OOM** (băm luồng 64 KiB, xác minh theo block 1 MiB, tạm dừng/tiếp tục resume, `.part` + đổi tên nguyên tử, làm sạch tên tệp).
-- Kết nối trực tiếp qua LAN (mDNS) và Internet (QUIC + hole punching + relay dự phòng bằng `iroh = 1.6.0`), xác thực bằng khóa Ed25519 + Safety Number.
+> Ứng dụng desktop ngang hàng (P2P) xây dựng 100% bằng **Rust** (không viết JavaScript/TypeScript thủ công): `p2p-core` (`iroh` QUIC + SQLCipher) · `src-tauri` (Tauri v2) · `src-ui` (Leptos 0.8 CSR → WebAssembly).
 
 ---
 
-## 2. Tiến độ theo giai đoạn (Mục 15 `Spec.md`)
+## 1. Tính năng chính
 
-| GĐ | Nội dung | Trạng thái | Kiểm chứng |
-| :-- | :--- | :--- | :--- |
-| **0** | Khung Cargo workspace, `rust-toolchain.toml`, CI, `deny.toml`, ghim version | ✅ Hoàn thành | `cargo check --workspace` xanh |
-| **1** | `crates/shared`: kiểu wire, giới hạn (`limits.rs`), HLC, ID (UUIDv7), Safety Number | ✅ Hoàn thành | 21 unit/property test xanh; build `wasm32` sạch |
-| **2** | `p2p-core` lõi: `Store` (SQLCipher + migration), `identity` (keyring + fallback mã hóa), `error` | ✅ Hoàn thành | Test migration, khóa SQLCipher, mock keyring & fallback file |
-| **3** | Mạng: endpoint `iroh 1.6.0`, mDNS, `SessionManager`, handshake, Control stream, pairing 1 lần, ưu tiên stream | ✅ Hoàn thành | 3 integration test 2-node (pairing + chat, chặn peer lạ, từ chối pairing) |
-| **4** | Chat đầy đủ: outbox nguyên tử, backoff/retry, `Delivered`/`Read` Ack, chống trùng, HLC drift clamping | ✅ Hoàn thành | 3 integration test 2-node (5 tin offline→online, trùng lặp, HLC + `Read`) |
-| **5** | Engine tệp: sender/receiver luồng 64 KiB, block 1 MiB, resume, `.part` + rename nguyên tử, `sanitize`, `FaultyStream` | ✅ Hoàn thành | 4 integration test (50 MiB ngắt/resume khớp SHA-256, sửa tệp nguồn, 100 MiB streaming, chat p95 ≤ 200 ms khi gửi 50 MiB) |
-| **6** | `src-tauri`: state, lệnh IPC, sự kiện, throttle tiến trình 10 Hz + EMA, capabilities/CSP | ⏳ Chưa làm | — |
-| **7** | `src-ui` (Leptos CSR → WASM): toàn bộ màn hình, trạng thái lỗi/offline, i18n `vi`/`en` | ⏳ Chưa làm | — |
-| **8** | Hoàn thiện: xoay vòng log, cài đặt, System Tray, đóng gói, tài liệu người dùng | ⏳ Chưa làm | — |
+- **Nhắn tin 1-1 offline-first:** Lưu hàng đợi gửi (outbox) bền vững trong SQLCipher trước khi gửi; đồng hồ logic lai (HLC) có kẹp độ lệch chống giả mạo thời gian; xác nhận `Delivered` / `Read`; chống trùng idempotent; tự gửi lại khi đối tác trực tuyến.
+- **Truyền tệp dung lượng lớn Zero-OOM:** Đọc/ghi luồng 64 KiB (không bao giờ nạp cả tệp vào RAM kể cả phía UI/WASM); băm SHA-256 theo từng block 1 MiB + SHA-256 toàn tệp; tạm dừng/tiếp tục (resume) ở mức block; tệp `.part` + đổi tên nguyên tử; làm sạch tên tệp chống path traversal (`../../`, tên dành riêng Windows).
+- **Mạng LAN & Internet:** Một kết nối QUIC duy nhất mỗi cặp peer (`/rustp2p/1`) qua `iroh = 1.6.0` (hole punching + relay dự phòng + tìm thiết bị trong LAN bằng mDNS); ưu tiên stream Control cao hơn stream File để tin nhắn không bị nghẽn khi đang truyền tệp.
+- **Bảo mật & Quyền riêng tư:**
+  - Chỉ thiết bị trong danh bạ (đã pairing qua ticket dùng một lần) mới được kết nối.
+  - Xác minh danh tính bằng **Safety Number** (30 chữ số + mã QR SVG).
+  - Khóa Ed25519 và khóa DB SQLCipher lưu trong OS keyring (có fallback mã hóa Argon2id + XChaCha20-Poly1305).
+  - Tauri v2 CSP chặt, quyền tối thiểu (`core:default`, `dialog:allow-open`), không cấp quyền đọc/ghi filesystem cho webview.
+  - Log xoay vòng hằng ngày (`tracing-appender`) và tính năng **Xuất log chẩn đoán** tự động lọc ticket, chuỗi hex dài và đường dẫn người dùng.
+- **Trải nghiệm desktop:** Đa ngôn ngữ **Tiếng Việt / English** (mặc định theo hệ điều hành), giao diện tối dùng biến CSS, **System Tray** chạy nền khi đóng cửa sổ.
 
-**Tổng hiện tại:** **59/59 test xanh** (`shared`: 21, `p2p-core` unit: 28, integration 2-node: 10); `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` và `cargo check -p shared --target wasm32-unknown-unknown` đều sạch.
-
----
-
-## 3. Cấu trúc Workspace hiện tại
-
-```text
-├── Cargo.toml                  # Workspace & ghim cứng phiên bản (=x.y.z)
-├── .cargo/config.toml          # Cờ linker MinGW cho iroh 1.6.0 trên Windows GNU
-├── .gitignore
-├── Spec.md                     # Đặc tả kỹ thuật (nguồn sự thật duy nhất)
-├── DECISIONS.md                # Phiên bản đã ghim & quyết định kiến trúc
-├── crates/
-│   ├── shared/                 # Kiểu dùng chung native + WASM (wire, hlc, ids, limits, safety, ui_types)
-│   └── p2p-core/               # Lõi P2P độc lập UI
-│       ├── src/error.rs
-│       ├── src/identity.rs
-│       ├── src/store/          # SQLCipher + migrations/0001_init.sql
-│       ├── src/net/            # endpoint, codec, priority, session
-│       ├── src/trust.rs        # PairingTicket, QR SVG, Safety Number
-│       ├── src/chat/           # service, outbox
-│       ├── src/files/          # state, sanitize, hashing, sender, receiver
-│       ├── src/testing/        # TestNode, FaultyStream
-│       └── tests/              # phase3_network.rs, phase4_chat.rs, phase5_files.rs
-├── src-tauri/                  # Khung desktop shell (triển khai ở GĐ 6)
-└── src-ui/                     # Khung giao diện Leptos WASM (triển khai ở GĐ 7)
-```
+> **Lưu ý về mô hình mối đe dọa:** RustP2P bảo vệ dữ liệu trên đường truyền (TLS 1.3 / Ed25519) và chống tráo khóa ban đầu (Safety Number), nhưng **không** bảo vệ trước trường hợp máy tính của người dùng đã bị chiếm quyền kiểm soát (compromised host), và **không** che giấu metadata (ai kết nối với ai) trước máy chủ relay.
 
 ---
 
-## 4. Lệnh kiểm tra nhanh
+## 2. Yêu cầu hệ thống
 
-### Linux / macOS / Windows MSVC
+- **Rust toolchain:** Rust stable ≥ 1.94 kèm target `wasm32-unknown-unknown`:
+  ```bash
+  rustup target add wasm32-unknown-unknown
+  ```
+- **Công cụ build UI & đóng gói:**
+  ```bash
+  cargo install --locked trunk tauri-cli
+  ```
+- **Phụ thuộc theo hệ điều hành:**
+  - **Windows:** WebView2 Runtime (có sẵn trên Windows 10/11). Nếu dùng toolchain MinGW (`x86_64-pc-windows-gnu`), cần OpenSSL (`OPENSSL_DIR`) và `CARGO_TARGET_DIR` ở đường dẫn không có dấu cách để `windres` biên dịch tài nguyên Windows.
+  - **Linux (Ubuntu/Debian):**
+    ```bash
+    sudo apt-get update
+    sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+    ```
+  - **macOS:** Xcode Command Line Tools (`xcode-select --install`).
+
+---
+
+## 3. Build, chạy thử & đóng gói
+
+### 3.1 Build giao diện WASM (`src-ui`)
 ```bash
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo check -p shared --target wasm32-unknown-unknown
+cd src-ui
+trunk build
+cd ..
 ```
 
-### Windows MinGW (`x86_64-pc-windows-gnu` với Strawberry OpenSSL cục bộ)
-```powershell
-$env:OPENSSL_NO_VENDOR='1'
-$env:OPENSSL_DIR='C:\Strawberry\c'
-$env:OPENSSL_STATIC='1'
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo check -p shared --target wasm32-unknown-unknown
+### 3.2 Chạy chế độ phát triển (`cargo tauri dev`)
+```bash
+cargo tauri dev
 ```
+*(Trên Windows MinGW khi repo nằm trong thư mục có dấu cách, đặt `CARGO_TARGET_DIR` sang đường dẫn không dấu cách trước khi chạy, ví dụ `$env:CARGO_TARGET_DIR='C:\Users\Grey\DOWNLO~1\SCHEDU~1\target'`.)*
+
+### 3.3 Chạy 2 instance độc lập trên cùng 1 máy (demo Pairing → Chat → Truyền tệp → Safety Number)
+Dùng biến môi trường `RUSTP2P_PROFILE` để tách riêng thư mục dữ liệu và keyring cho mỗi instance:
+
+```powershell
+# Cửa sổ 1 (Alice)
+$env:RUSTP2P_PROFILE='alice'
+cargo tauri dev
+
+# Cửa sổ 2 (Bob)
+$env:RUSTP2P_PROFILE='bob'
+cargo tauri dev
+```
+
+### 3.4 Đóng gói phát hành (`cargo tauri build`)
+```bash
+cd src-ui && trunk build && cd ..
+cargo tauri build
+```
+
+---
+
+## 4. Hướng dẫn sử dụng nhanh
+
+1. **Kết bạn (Pairing):**
+   - Máy A bấm **Ticket của tôi** → tạo ticket (mặc định chỉ chứa `EndpointId` + relay để tránh lộ IP; có thể bật *"Kèm địa chỉ IP trực tiếp"* nếu dùng LAN không có Internet) → sao chép chuỗi ticket hoặc đưa mã QR.
+   - Máy B bấm **Thêm bạn** → dán ticket → bấm **Kết nối & Kết bạn**.
+   - Máy A thấy hộp thoại yêu cầu kết bạn → bấm **Chấp nhận**.
+2. **Xác minh bảo mật (Safety Number):**
+   - Mở hội thoại với đối tác → bấm **Xác minh bảo mật**.
+   - Hai máy so khớp 30 chữ số (hoặc mã QR) qua kênh ngoài; khi trùng khớp bấm **Đã xác minh** (`Verified`).
+3. **Nhắn tin & Truyền tệp:**
+   - Nhập tin nhắn (`Enter` gửi, `Shift+Enter` xuống dòng). Nếu đối tác ngoại tuyến, tin lưu vào outbox và tự gửi khi trực tuyến.
+   - Bấm **Đính kèm tệp** hoặc kéo-thả tệp trực tiếp vào cửa sổ để gửi. Dùng **Tạm dừng / Tiếp tục / Hủy** và **Mở thư mục** ngay tại khay truyền tệp.
+4. **Cài đặt & Xuất log chẩn đoán:**
+   - Bấm **Cài đặt** ở góc trên bên trái để đổi tên hiển thị, thư mục tải xuống, bật/tắt mDNS, ngôn ngữ (`Theo hệ điều hành` / `Tiếng Việt` / `English`), số tệp truyền song song, thời hạn dọn `.part` mồ côi, chế độ thu nhỏ xuống khay hệ thống, và bấm **Xuất log chẩn đoán** để tạo tệp log đã lọc dữ liệu nhạy cảm.
+
+---
+
+## 5. Kiểm thử & CI
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p shared -p src-ui --target wasm32-unknown-unknown -- -D warnings
+cargo test --workspace
+```
+
+---
+
+## 6. Roadmap sau MVP
+
+- Cập nhật tự động và ký mã ứng dụng (code signing).
+- Chat nhóm và đồng bộ đa thiết bị (yêu cầu E2EE tầng ứng dụng với Double Ratchet nếu qua nút trung gian).
+- Truyền cả thư mục, gửi tệp tới nhiều người, và giới hạn băng thông tùy chỉnh trong UI.
