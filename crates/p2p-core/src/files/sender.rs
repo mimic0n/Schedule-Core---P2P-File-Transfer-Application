@@ -13,6 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt
 use tokio_util::sync::CancellationToken;
 
 use crate::error::FileError;
+use crate::files::bandwidth::BandwidthLimiter;
 use crate::files::hashing::{hash_block_streaming, hash_file_streaming, inspect_regular_file};
 use crate::files::state::{block_offset, expected_block_len};
 use crate::net::codec::{read_file_frame, write_file_frame};
@@ -63,6 +64,33 @@ pub async fn stream_file_blocks<W, R, F>(
     send_stream: &mut W,
     recv_stream: &mut R,
     cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<SendOutcome, FileError>
+where
+    W: AsyncWrite + Unpin,
+    R: AsyncRead + Unpin,
+    F: FnMut(u64),
+{
+    stream_file_blocks_with_limiter(
+        spec,
+        have_blocks,
+        send_stream,
+        recv_stream,
+        cancel,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`stream_file_blocks`], with an optional shared [`BandwidthLimiter`] (SPEC §19.1).
+pub async fn stream_file_blocks_with_limiter<W, R, F>(
+    spec: &SenderTransferSpec,
+    have_blocks: &[(u32, u32)],
+    send_stream: &mut W,
+    recv_stream: &mut R,
+    cancel: &CancellationToken,
+    limiter: Option<&BandwidthLimiter>,
     mut on_progress: F,
 ) -> Result<SendOutcome, FileError>
 where
@@ -135,6 +163,9 @@ where
                 let n = file.read(&mut chunk_buf[..to_read]).await?;
                 if n == 0 {
                     return Err(FileError::SourceModified);
+                }
+                if let Some(lim) = limiter {
+                    lim.acquire(n, cancel).await?;
                 }
                 send_stream
                     .write_all(&chunk_buf[..n])

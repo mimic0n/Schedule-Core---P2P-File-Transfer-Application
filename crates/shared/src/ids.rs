@@ -3,11 +3,29 @@
 /// 32-byte Ed25519 public key identifying a peer (`iroh::EndpointId`).
 pub type PeerId = [u8; 32];
 
+/// 32-byte root Ed25519 public key identifying a user account across multiple devices (SPEC §19.3).
+pub type AccountId = [u8; 32];
+
+/// 32-byte Ed25519 public key identifying a specific device (`iroh::EndpointId`, SPEC §19.3).
+pub type DeviceId = PeerId;
+
 /// 16-byte time-ordered message identifier (UUIDv7).
 pub type MsgId = [u8; 16];
 
 /// 16-byte time-ordered file transfer identifier (UUIDv7).
 pub type TransferId = [u8; 16];
+
+/// 16-byte time-ordered batch identifier grouping multi-recipient or folder transfers (UUIDv7).
+pub type BatchId = [u8; 16];
+
+/// 16-byte time-ordered group conversation identifier (UUIDv7, SPEC §19.3).
+pub type GroupId = [u8; 16];
+
+/// 16-byte time-ordered multi-device sync event identifier (UUIDv7, SPEC §19.3).
+pub type EventId = [u8; 16];
+
+/// 16-byte time-ordered mailbox envelope identifier (UUIDv7, SPEC §19.3).
+pub type EnvelopeId = [u8; 16];
 
 /// 16-byte random one-time pairing ticket identifier.
 pub type TicketId = [u8; 16];
@@ -23,6 +41,34 @@ pub fn new_msg_id() -> MsgId {
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn new_transfer_id() -> TransferId {
+    uuid::Uuid::now_v7().into_bytes()
+}
+
+/// Generates a new UUIDv7 `BatchId` on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn new_batch_id() -> BatchId {
+    uuid::Uuid::now_v7().into_bytes()
+}
+
+/// Generates a new UUIDv7 `GroupId` on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn new_group_id() -> GroupId {
+    uuid::Uuid::now_v7().into_bytes()
+}
+
+/// Generates a new UUIDv7 `EventId` on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn new_event_id() -> EventId {
+    uuid::Uuid::now_v7().into_bytes()
+}
+
+/// Generates a new UUIDv7 `EnvelopeId` on native targets.
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn new_envelope_id() -> EnvelopeId {
     uuid::Uuid::now_v7().into_bytes()
 }
 

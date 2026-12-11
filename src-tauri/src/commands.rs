@@ -5,15 +5,18 @@ use std::path::PathBuf;
 
 use p2p_core::error::CoreError;
 use p2p_core::net::endpoint::EndpointConfig;
-use shared::ids::{MsgId, PeerId, TransferId, from_hex, to_hex};
+use shared::ids::{GroupId, MsgId, PeerId, TransferId, from_hex, to_hex};
+use shared::limits::MAX_BANDWIDTH_LIMIT_KBPS;
 use shared::ui_types::{
-    ContactInfo, ErrorCode, IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, TicketInfo,
-    TicketOptions, TransferFilter, TransferInfo, UiError,
+    BatchTransferResult, ContactInfo, DeviceInfo, ErrorCode, GroupInfo, GroupMessageInfo,
+    IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, TicketInfo, TicketOptions,
+    TransferFilter, TransferInfo, UiError, UpdateCheckResult,
 };
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::events::{
-    contact_record_to_info, is_terminal_transfer_state, message_record_to_info,
+    contact_record_to_info, device_record_to_info, group_message_record_to_info,
+    group_record_to_info, is_terminal_transfer_state, message_record_to_info,
     transfer_record_to_info,
 };
 use crate::state::AppState;
@@ -35,6 +38,11 @@ fn parse_msg_id(hex: &str) -> Result<MsgId, UiError> {
 fn parse_transfer_id(hex: &str) -> Result<TransferId, UiError> {
     from_hex::<16>(hex.trim())
         .map_err(|e| UiError::new(ErrorCode::InvalidInput, format!("invalid transfer_id: {e}")))
+}
+
+fn parse_group_id(hex: &str) -> Result<GroupId, UiError> {
+    from_hex::<16>(hex.trim())
+        .map_err(|e| UiError::new(ErrorCode::InvalidInput, format!("invalid group_id: {e}")))
 }
 
 fn map_core_err(err: CoreError) -> UiError {
@@ -77,6 +85,42 @@ async fn validate_source_file_path(raw_path: &str) -> Result<PathBuf, UiError> {
     Ok(path)
 }
 
+/// Validates a folder path supplied by the UI before offering it (SPEC §9.6, §19.1):
+/// must be non-empty, exist, not be a symlink, and be a directory.
+async fn validate_source_folder_path(raw_path: &str) -> Result<PathBuf, UiError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(UiError::new(
+            ErrorCode::InvalidInput,
+            "folder path must not be empty",
+        ));
+    }
+    let path = PathBuf::from(trimmed);
+    let meta = tokio::fs::symlink_metadata(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            UiError::new(ErrorCode::FileNotFound, "source folder not found")
+        } else {
+            UiError::new(
+                ErrorCode::PermissionDenied,
+                format!("cannot access source folder: {err}"),
+            )
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(UiError::new(
+            ErrorCode::PermissionDenied,
+            "symlinks are not allowed as transfer sources",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(UiError::new(
+            ErrorCode::InvalidInput,
+            "transfer source must be a directory",
+        ));
+    }
+    Ok(path)
+}
+
 fn validate_settings(settings: &Settings) -> Result<(), UiError> {
     if settings.max_concurrent_transfers == 0 || settings.max_concurrent_transfers > 32 {
         return Err(UiError::new(
@@ -94,6 +138,18 @@ fn validate_settings(settings: &Settings) -> Result<(), UiError> {
         return Err(UiError::new(
             ErrorCode::InvalidInput,
             "orphan_part_retention_days must be <= 3650",
+        ));
+    }
+    if settings.upload_limit_kbps > MAX_BANDWIDTH_LIMIT_KBPS {
+        return Err(UiError::new(
+            ErrorCode::InvalidInput,
+            "upload_limit_kbps exceeds maximum allowed limit",
+        ));
+    }
+    if settings.download_limit_kbps > MAX_BANDWIDTH_LIMIT_KBPS {
+        return Err(UiError::new(
+            ErrorCode::InvalidInput,
+            "download_limit_kbps exceeds maximum allowed limit",
         ));
     }
     if let Some(url) = settings.custom_relay_url.as_deref()
@@ -296,6 +352,109 @@ pub async fn offer_file_impl(
     Ok(to_hex(&transfer_id))
 }
 
+/// Sends one or more regular files to multiple peers under a single `BatchId` (SPEC §19.1).
+pub async fn send_files_to_peers_impl(
+    state: &AppState,
+    peer_ids: Vec<String>,
+    paths: Vec<String>,
+) -> Result<BatchTransferResult, UiError> {
+    if peer_ids.is_empty() || paths.is_empty() {
+        return Err(UiError::new(
+            ErrorCode::InvalidInput,
+            "peer_ids and paths must not be empty",
+        ));
+    }
+    let mut parsed_peers = Vec::with_capacity(peer_ids.len());
+    for raw in &peer_ids {
+        parsed_peers.push(parse_peer_id(raw)?);
+    }
+    let mut validated_paths = Vec::with_capacity(paths.len());
+    for raw in &paths {
+        validated_paths.push(validate_source_file_path(raw).await?);
+    }
+    let (batch_id, transfer_ids) = state
+        .node()
+        .offer_files_to_peers(&parsed_peers, &validated_paths)
+        .await
+        .map_err(map_core_err)?;
+    Ok(BatchTransferResult {
+        batch_id: to_hex(&batch_id),
+        transfer_ids: transfer_ids.iter().map(|id| to_hex(id)).collect(),
+    })
+}
+
+/// Scans a local folder and offers all contained regular files to one or more peers (SPEC §19.1).
+pub async fn offer_folder_impl(
+    state: &AppState,
+    peer_ids: Vec<String>,
+    folder_path: String,
+) -> Result<BatchTransferResult, UiError> {
+    if peer_ids.is_empty() {
+        return Err(UiError::new(
+            ErrorCode::InvalidInput,
+            "peer_ids must not be empty",
+        ));
+    }
+    let mut parsed_peers = Vec::with_capacity(peer_ids.len());
+    for raw in &peer_ids {
+        parsed_peers.push(parse_peer_id(raw)?);
+    }
+    let validated_dir = validate_source_folder_path(&folder_path).await?;
+    let (batch_id, transfer_ids) = state
+        .node()
+        .offer_folder(&parsed_peers, validated_dir)
+        .await
+        .map_err(map_core_err)?;
+    Ok(BatchTransferResult {
+        batch_id: to_hex(&batch_id),
+        transfer_ids: transfer_ids.iter().map(|id| to_hex(id)).collect(),
+    })
+}
+
+/// Dispatches a dragged-and-dropped path (regular file or directory) to `peer_id` (SPEC §19.1).
+pub async fn offer_path_impl(
+    state: &AppState,
+    peer_id: String,
+    path: String,
+) -> Result<Vec<String>, UiError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err(UiError::new(
+            ErrorCode::InvalidInput,
+            "path must not be empty",
+        ));
+    }
+    let p = PathBuf::from(trimmed);
+    let meta = tokio::fs::symlink_metadata(&p).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            UiError::new(ErrorCode::FileNotFound, "source path not found")
+        } else {
+            UiError::new(
+                ErrorCode::PermissionDenied,
+                format!("cannot access source path: {err}"),
+            )
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(UiError::new(
+            ErrorCode::PermissionDenied,
+            "symlinks are not allowed as transfer sources",
+        ));
+    }
+    if meta.is_dir() {
+        let res = offer_folder_impl(state, vec![peer_id], trimmed.to_owned()).await?;
+        Ok(res.transfer_ids)
+    } else if meta.is_file() {
+        let tid = offer_file_impl(state, peer_id, trimmed.to_owned()).await?;
+        Ok(vec![tid])
+    } else {
+        Err(UiError::new(
+            ErrorCode::InvalidInput,
+            "transfer source must be a regular file or directory",
+        ))
+    }
+}
+
 pub async fn respond_offer_impl(
     state: &AppState,
     transfer_id: String,
@@ -379,6 +538,9 @@ pub async fn get_settings_impl(state: &AppState) -> Result<Settings, UiError> {
 pub async fn update_settings_impl(state: &AppState, settings: Settings) -> Result<(), UiError> {
     validate_settings(&settings)?;
     state.set_minimize_to_tray(settings.minimize_to_tray);
+    state
+        .node()
+        .set_bandwidth_limits(settings.upload_limit_kbps, settings.download_limit_kbps);
     state
         .node()
         .store()
@@ -596,6 +758,33 @@ pub async fn offer_file(
 }
 
 #[tauri::command]
+pub async fn send_files_to_peers(
+    state: State<'_, AppState>,
+    peer_ids: Vec<String>,
+    paths: Vec<String>,
+) -> Result<BatchTransferResult, UiError> {
+    send_files_to_peers_impl(state.inner(), peer_ids, paths).await
+}
+
+#[tauri::command]
+pub async fn offer_folder(
+    state: State<'_, AppState>,
+    peer_ids: Vec<String>,
+    folder_path: String,
+) -> Result<BatchTransferResult, UiError> {
+    offer_folder_impl(state.inner(), peer_ids, folder_path).await
+}
+
+#[tauri::command]
+pub async fn offer_path(
+    state: State<'_, AppState>,
+    peer_id: String,
+    path: String,
+) -> Result<Vec<String>, UiError> {
+    offer_path_impl(state.inner(), peer_id, path).await
+}
+
+#[tauri::command]
 pub async fn respond_offer(
     state: State<'_, AppState>,
     transfer_id: String,
@@ -648,6 +837,150 @@ pub async fn update_settings(
     settings: Settings,
 ) -> Result<(), UiError> {
     update_settings_impl(state.inner(), settings).await
+}
+
+pub async fn create_group_impl(
+    state: &AppState,
+    name: String,
+    member_ids: Vec<String>,
+) -> Result<GroupInfo, UiError> {
+    let mut parsed = Vec::with_capacity(member_ids.len());
+    for raw in &member_ids {
+        parsed.push(parse_peer_id(raw)?);
+    }
+    let rec = state
+        .node()
+        .create_group(name, parsed)
+        .await
+        .map_err(map_core_err)?;
+    Ok(group_record_to_info(rec))
+}
+
+pub async fn list_groups_impl(state: &AppState) -> Result<Vec<GroupInfo>, UiError> {
+    let rows = state.node().list_groups().await.map_err(map_core_err)?;
+    Ok(rows.into_iter().map(group_record_to_info).collect())
+}
+
+pub async fn send_group_message_impl(
+    state: &AppState,
+    group_id: String,
+    body: String,
+) -> Result<String, UiError> {
+    let gid = parse_group_id(&group_id)?;
+    let mid = state
+        .node()
+        .send_group_message(gid, body)
+        .await
+        .map_err(map_core_err)?;
+    Ok(to_hex(&mid))
+}
+
+pub async fn list_group_messages_impl(
+    state: &AppState,
+    group_id: String,
+    limit: u32,
+) -> Result<Vec<GroupMessageInfo>, UiError> {
+    let gid = parse_group_id(&group_id)?;
+    let clamped = limit.clamp(1, 200);
+    let rows = state
+        .node()
+        .list_group_messages(gid, clamped)
+        .await
+        .map_err(map_core_err)?;
+    Ok(rows.into_iter().map(group_message_record_to_info).collect())
+}
+
+pub async fn list_linked_devices_impl(state: &AppState) -> Result<Vec<DeviceInfo>, UiError> {
+    let local_id = state.node().peer_id();
+    let rows = state
+        .node()
+        .list_linked_devices()
+        .await
+        .map_err(map_core_err)?;
+    Ok(rows
+        .into_iter()
+        .map(|r| device_record_to_info(r, local_id))
+        .collect())
+}
+
+pub async fn revoke_device_impl(state: &AppState, device_id: String) -> Result<(), UiError> {
+    let dev = parse_peer_id(&device_id)?;
+    let _ = state
+        .node()
+        .revoke_device(dev)
+        .await
+        .map_err(map_core_err)?;
+    Ok(())
+}
+
+pub async fn sync_from_mailbox_impl(state: &AppState) -> Result<usize, UiError> {
+    let out = state
+        .node()
+        .sync_from_mailbox()
+        .await
+        .map_err(map_core_err)?;
+    Ok(out.sync_events_applied + out.group_messages.len() + out.groups_updated.len())
+}
+
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> Result<UpdateCheckResult, UiError> {
+    crate::updater::check_update_impl(&app).await
+}
+
+#[tauri::command]
+pub async fn install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<(), UiError> {
+    crate::updater::install_update_impl(&app, state.inner(), force.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn create_group(
+    state: State<'_, AppState>,
+    name: String,
+    member_ids: Vec<String>,
+) -> Result<GroupInfo, UiError> {
+    create_group_impl(state.inner(), name, member_ids).await
+}
+
+#[tauri::command]
+pub async fn list_groups(state: State<'_, AppState>) -> Result<Vec<GroupInfo>, UiError> {
+    list_groups_impl(state.inner()).await
+}
+
+#[tauri::command]
+pub async fn send_group_message(
+    state: State<'_, AppState>,
+    group_id: String,
+    body: String,
+) -> Result<String, UiError> {
+    send_group_message_impl(state.inner(), group_id, body).await
+}
+
+#[tauri::command]
+pub async fn list_group_messages(
+    state: State<'_, AppState>,
+    group_id: String,
+    limit: u32,
+) -> Result<Vec<GroupMessageInfo>, UiError> {
+    list_group_messages_impl(state.inner(), group_id, limit).await
+}
+
+#[tauri::command]
+pub async fn list_linked_devices(state: State<'_, AppState>) -> Result<Vec<DeviceInfo>, UiError> {
+    list_linked_devices_impl(state.inner()).await
+}
+
+#[tauri::command]
+pub async fn revoke_device(state: State<'_, AppState>, device_id: String) -> Result<(), UiError> {
+    revoke_device_impl(state.inner(), device_id).await
+}
+
+#[tauri::command]
+pub async fn sync_from_mailbox(state: State<'_, AppState>) -> Result<usize, UiError> {
+    sync_from_mailbox_impl(state.inner()).await
 }
 
 #[tauri::command]

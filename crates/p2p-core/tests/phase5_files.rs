@@ -152,6 +152,8 @@ async fn transfer_50mb_interrupt_at_50_percent_and_resume_matches_sha256() {
             error: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
+            batch_id: None,
+            relative_path: None,
         })
         .await
         .expect("transfer row");
@@ -171,6 +173,7 @@ async fn transfer_50mb_interrupt_at_50_percent_and_resume_matches_sha256() {
         block_size: FILE_BLOCK_SIZE,
         sha256: src_sha,
         download_dir: dst_dir.path().to_path_buf(),
+        relative_path: None,
     };
 
     // Pass 1: FaultyStream severs the transfer right around ~50% (26 MiB).
@@ -488,6 +491,8 @@ async fn streaming_100mb_transfer_uses_constant_64k_buffers() {
             error: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
+            batch_id: None,
+            relative_path: None,
         })
         .await
         .expect("transfer");
@@ -507,6 +512,7 @@ async fn streaming_100mb_transfer_uses_constant_64k_buffers() {
         block_size: FILE_BLOCK_SIZE,
         sha256: src_sha,
         download_dir: dst_dir.path().to_path_buf(),
+        relative_path: None,
     };
 
     let (mut s_tx, mut r_rx) = tokio::io::duplex(256 * 1024);

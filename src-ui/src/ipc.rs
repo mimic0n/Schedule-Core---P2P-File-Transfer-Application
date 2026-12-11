@@ -9,8 +9,9 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::ui_types::{
-    ContactInfo, ErrorCode, IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, TicketInfo,
-    TicketOptions, TransferFilter, TransferInfo, UiError,
+    BatchTransferResult, ContactInfo, DeviceInfo, ErrorCode, GroupInfo, GroupMessageInfo,
+    IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, TicketInfo, TicketOptions,
+    TransferFilter, TransferInfo, UiError, UpdateCheckResult,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -103,6 +104,30 @@ pub async fn pick_file_path() -> Result<Option<String>, UiError> {
         },
     )
     .await
+}
+
+/// Opens a native OS multi-file picker via `tauri-plugin-dialog` (returns paths only, Zero-OOM).
+pub async fn pick_multiple_file_paths() -> Result<Vec<String>, UiError> {
+    #[derive(Serialize)]
+    struct DialogOpenArgs {
+        options: DialogOpenOptions,
+    }
+    #[derive(Serialize)]
+    struct DialogOpenOptions {
+        multiple: bool,
+        directory: bool,
+    }
+    let res: Option<Vec<String>> = invoke_cmd(
+        "plugin:dialog|open",
+        &DialogOpenArgs {
+            options: DialogOpenOptions {
+                multiple: true,
+                directory: false,
+            },
+        },
+    )
+    .await?;
+    Ok(res.unwrap_or_default())
 }
 
 /// Opens a native OS directory picker via `tauri-plugin-dialog`.
@@ -299,6 +324,49 @@ pub async fn offer_file(peer_id: String, path: String) -> Result<String, UiError
     invoke_cmd("offer_file", &Args { peer_id, path }).await
 }
 
+pub async fn send_files_to_peers(
+    peer_ids: Vec<String>,
+    paths: Vec<String>,
+) -> Result<BatchTransferResult, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        peer_ids: Vec<String>,
+        paths: Vec<String>,
+    }
+    invoke_cmd("send_files_to_peers", &Args { peer_ids, paths }).await
+}
+
+pub async fn offer_folder(
+    peer_ids: Vec<String>,
+    folder_path: String,
+) -> Result<BatchTransferResult, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        peer_ids: Vec<String>,
+        folder_path: String,
+    }
+    invoke_cmd(
+        "offer_folder",
+        &Args {
+            peer_ids,
+            folder_path,
+        },
+    )
+    .await
+}
+
+pub async fn offer_path(peer_id: String, path: String) -> Result<Vec<String>, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        peer_id: String,
+        path: String,
+    }
+    invoke_cmd("offer_path", &Args { peer_id, path }).await
+}
+
 pub async fn respond_offer(
     transfer_id: String,
     accept: bool,
@@ -382,4 +450,71 @@ pub async fn open_transfer_folder(transfer_id: String) -> Result<(), UiError> {
 
 pub async fn export_diagnostic_logs() -> Result<String, UiError> {
     invoke_no_args("export_diagnostic_logs").await
+}
+
+pub async fn check_update() -> Result<UpdateCheckResult, UiError> {
+    invoke_no_args("check_update").await
+}
+
+pub async fn install_update(force: bool) -> Result<(), UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        force: bool,
+    }
+    invoke_cmd("install_update", &Args { force }).await
+}
+
+pub async fn create_group(name: String, member_ids: Vec<String>) -> Result<GroupInfo, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        name: String,
+        member_ids: Vec<String>,
+    }
+    invoke_cmd("create_group", &Args { name, member_ids }).await
+}
+
+pub async fn list_groups() -> Result<Vec<GroupInfo>, UiError> {
+    invoke_no_args("list_groups").await
+}
+
+pub async fn send_group_message(group_id: String, body: String) -> Result<String, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        group_id: String,
+        body: String,
+    }
+    invoke_cmd("send_group_message", &Args { group_id, body }).await
+}
+
+pub async fn list_group_messages(
+    group_id: String,
+    limit: u32,
+) -> Result<Vec<GroupMessageInfo>, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        group_id: String,
+        limit: u32,
+    }
+    invoke_cmd("list_group_messages", &Args { group_id, limit }).await
+}
+
+pub async fn list_linked_devices() -> Result<Vec<DeviceInfo>, UiError> {
+    invoke_no_args("list_linked_devices").await
+}
+
+pub async fn revoke_device(device_id: String) -> Result<(), UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        device_id: String,
+    }
+    invoke_cmd("revoke_device", &Args { device_id }).await
+}
+
+pub async fn sync_from_mailbox() -> Result<usize, UiError> {
+    invoke_no_args("sync_from_mailbox").await
 }

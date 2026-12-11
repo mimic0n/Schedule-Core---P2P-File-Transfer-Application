@@ -6,6 +6,30 @@ pub const ALPN: &[u8] = b"/rustp2p/1";
 /// Wire protocol major version.
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// `Hello.capabilities` bitflag indicating support for folder transfers & batch offers (SPEC §19.1).
+pub const CAP_FOLDER_TRANSFER: u32 = 1 << 0;
+
+/// `Hello.capabilities` bitflag indicating support for E2EE group chat (SPEC §19.3).
+pub const CAP_GROUP_CHAT: u32 = 1 << 1;
+
+/// `Hello.capabilities` bitflag indicating support for multi-device sync (SPEC §19.3).
+pub const CAP_MULTI_DEVICE_SYNC: u32 = 1 << 2;
+
+/// `Hello.capabilities` bitflag indicating support for application-layer Double Ratchet E2EE (SPEC §19.3).
+pub const CAP_APP_E2EE: u32 = 1 << 3;
+
+/// Maximum UTF-8 byte length of a group conversation name (SPEC §19.3).
+pub const MAX_GROUP_NAME_BYTES: usize = 64;
+
+/// Maximum number of member devices allowed in a single group conversation (SPEC §19.3).
+pub const MAX_GROUP_MEMBERS: usize = 128;
+
+/// Maximum ciphertext payload bytes inside an E2EE or mailbox envelope (SPEC §19.3).
+pub const MAX_ENVELOPE_BYTES: usize = 48 * 1024;
+
+/// Maximum out-of-order skipped message keys retained per Double Ratchet session (DoS bound).
+pub const MAX_SKIPPED_RATCHET_KEYS: usize = 256;
+
 /// Maximum size in bytes of a single Control stream frame payload (64 KiB).
 pub const MAX_CONTROL_FRAME: usize = 64 * 1024;
 
@@ -20,6 +44,24 @@ pub const MAX_DISPLAY_NAME_BYTES: usize = 64;
 
 /// Maximum UTF-8 byte length of a file name on the wire.
 pub const MAX_FILENAME_BYTES: usize = 255;
+
+/// Maximum UTF-8 byte length of a POSIX relative path inside a folder transfer (SPEC §19.1).
+pub const MAX_RELATIVE_PATH_BYTES: usize = 1024;
+
+/// Maximum directory nesting depth allowed in a folder transfer (SPEC §19.1).
+pub const MAX_FOLDER_DEPTH: usize = 32;
+
+/// Maximum number of regular files allowed in a single folder transfer (SPEC §19.1).
+pub const MAX_FOLDER_FILES: usize = 10_000;
+
+/// Default upload bandwidth limit in KiB/s (`0` = unlimited, SPEC §19.1).
+pub const DEFAULT_UPLOAD_LIMIT_KBPS: u64 = 0;
+
+/// Default download bandwidth limit in KiB/s (`0` = unlimited, SPEC §19.1).
+pub const DEFAULT_DOWNLOAD_LIMIT_KBPS: u64 = 0;
+
+/// Upper bound sanity limit for user-configured bandwidth throttling in KiB/s (~10 GiB/s).
+pub const MAX_BANDWIDTH_LIMIT_KBPS: u64 = 10_000_000;
 
 /// Block unit for file hashing and resume tracking (1 MiB).
 pub const FILE_BLOCK_SIZE: u32 = 1024 * 1024;

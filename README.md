@@ -7,7 +7,9 @@
 ## 1. Tính năng chính
 
 - **Nhắn tin 1-1 offline-first:** Lưu hàng đợi gửi (outbox) bền vững trong SQLCipher trước khi gửi; đồng hồ logic lai (HLC) có kẹp độ lệch chống giả mạo thời gian; xác nhận `Delivered` / `Read`; chống trùng idempotent; tự gửi lại khi đối tác trực tuyến.
-- **Truyền tệp dung lượng lớn Zero-OOM:** Đọc/ghi luồng 64 KiB (không bao giờ nạp cả tệp vào RAM kể cả phía UI/WASM); băm SHA-256 theo từng block 1 MiB + SHA-256 toàn tệp; tạm dừng/tiếp tục (resume) ở mức block; tệp `.part` + đổi tên nguyên tử; làm sạch tên tệp chống path traversal (`../../`, tên dành riêng Windows).
+- **Truyền tệp dung lượng lớn Zero-OOM, thư mục & đa người nhận:** Đọc/ghi luồng 64 KiB (không nạp tệp vào RAM kể cả phía UI/WASM); băm SHA-256 theo block 1 MiB + toàn tệp; tạm dừng/tiếp tục (resume) ở mức block; tệp `.part` + đổi tên nguyên tử; làm sạch tên tệp & đường dẫn tương đối chống path traversal; **truyền cả thư mục** (bỏ qua symlink), **gửi tệp tới nhiều người** (băm 1 lần qua cache, gom theo `batch_id`), và **giới hạn băng thông gửi/nhận tùy chỉnh** trong Cài đặt (Token Bucket hot-reload).
+- **Chat nhóm E2EE & Đồng bộ đa thiết bị:** Tách `AccountId` (khóa Ed25519 gốc) khỏi `DeviceId` (`EndpointId`), lưu bền vững khóa tài khoản & X25519 trong OS keyring; ký/xác minh `DeviceCertificate` & thu hồi thiết bị (`DeviceRevocation`); E2EE tầng ứng dụng bằng **Double Ratchet (X25519 + XChaCha20-Poly1305) + Sender Keys (HMAC-SHA256 + Ed25519)** kèm trừu tượng hóa nút trung gian không tin cậy (`UntrustedMailbox`) để chat nhóm offline-first và đồng bộ lịch sử/trạng thái đọc idempotent giữa các thiết bị liên kết.
+- **Cập nhật tự động & Ký mã ứng dụng:** Tích hợp `tauri-plugin-updater` + `tauri-plugin-process` với xác minh chữ ký Minisign, tự động chặn khởi động lại khi đang có phiên truyền tệp hoạt động, và workflow CI phát hành đa nền tảng ([.github/workflows/release.yml](.github/workflows/release.yml)).
 - **Mạng LAN & Internet:** Một kết nối QUIC duy nhất mỗi cặp peer (`/rustp2p/1`) qua `iroh = 1.6.0` (hole punching + relay dự phòng + tìm thiết bị trong LAN bằng mDNS); ưu tiên stream Control cao hơn stream File để tin nhắn không bị nghẽn khi đang truyền tệp.
 - **Bảo mật & Quyền riêng tư:**
   - Chỉ thiết bị trong danh bạ (đã pairing qua ticket dùng một lần) mới được kết nối.
@@ -106,8 +108,9 @@ cargo test --workspace
 
 ---
 
-## 6. Roadmap sau MVP
+## 6. Trạng thái Roadmap (Giai đoạn 9–11 đã hoàn thành)
 
-- Cập nhật tự động và ký mã ứng dụng (code signing).
-- Chat nhóm và đồng bộ đa thiết bị (yêu cầu E2EE tầng ứng dụng với Double Ratchet nếu qua nút trung gian).
-- Truyền cả thư mục, gửi tệp tới nhiều người, và giới hạn băng thông tùy chỉnh trong UI.
+- [x] **Giai đoạn 9:** Truyền cả thư mục, gửi tệp tới nhiều người (fan-out băm 1 lần), và giới hạn băng thông gửi/nhận tùy chỉnh trong UI.
+- [x] **Giai đoạn 10:** Cập nhật tự động (`tauri-plugin-updater` + `tauri-plugin-process`) kèm bảo vệ phiên truyền tệp và workflow ký mã/phát hành `.github/workflows/release.yml`.
+- [x] **Giai đoạn 11:** Tách `AccountId`/`DeviceId` lưu bền vững trong keyring, E2EE tầng ứng dụng (Double Ratchet + Sender Keys), chat nhóm offline-first, đồng bộ đa thiết bị và UI quản lý nhóm/thiết bị liên kết.
+- [ ] **Trước khi phát hành chính thức:** Điền `plugins.updater.pubkey` thật (`cargo tauri signer generate`), cấu hình GitHub Secrets ký mã, và (tùy chọn) triển khai adapter `HttpMailbox` nối tới máy chủ mailbox nếu cần đồng bộ offline qua Internet.

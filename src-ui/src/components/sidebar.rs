@@ -70,6 +70,22 @@ pub fn Sidebar() -> impl IntoView {
                     {move || state.locale().strings().btn_my_ticket}
                 </button>
             </div>
+            <div class="sidebar-actions" style="padding-top: 0;">
+                <button
+                    class="btn small"
+                    type="button"
+                    on:click=move |_| state.active_modal.set(ActiveModal::CreateGroup)
+                >
+                    {move || state.locale().strings().btn_create_group}
+                </button>
+                <button
+                    class="btn small"
+                    type="button"
+                    on:click=move |_| state.active_modal.set(ActiveModal::LinkedDevices)
+                >
+                    {move || state.locale().strings().btn_devices}
+                </button>
+            </div>
 
             <div class="contact-list" role="listbox">
                 <Show
@@ -138,6 +154,51 @@ pub fn Sidebar() -> impl IntoView {
                                                     view! { <span></span> }.into_any()
                                                 }
                                             }}
+                                        </div>
+                                    </div>
+                                </button>
+                            }
+                        }
+                    />
+                </Show>
+
+                <Show when=move || !state.groups.get().is_empty()>
+                    <div class="hint-text" style="padding: 10px 12px 4px; font-weight: 600;">
+                        {move || state.locale().strings().groups_heading}
+                    </div>
+                    <For
+                        each=move || state.groups.get()
+                        key=|g| (g.group_id.clone(), g.name.clone(), g.members.len())
+                        children=move |group| {
+                            let gid = group.group_id.clone();
+                            let gid_click = group.group_id.clone();
+                            let initials = peer_initials(&group.name);
+                            let name = group.name.clone();
+                            let member_count = group.members.len();
+
+                            view! {
+                                <button
+                                    type="button"
+                                    role="option"
+                                    class=move || {
+                                        if state.selected_group.get().as_deref() == Some(gid.as_str()) {
+                                            "contact-item active"
+                                        } else {
+                                            "contact-item"
+                                        }
+                                    }
+                                    on:click=move |_| state.select_group(gid_click.clone())
+                                >
+                                    <div class="avatar">{initials}</div>
+                                    <div class="contact-meta">
+                                        <div class="contact-row">
+                                            <span class="contact-name">{name}</span>
+                                        </div>
+                                        <div class="contact-row" style="margin-top: 4px;">
+                                            <span class="badge">
+                                                {member_count} " " {move || state.locale().strings().group_members_suffix}
+                                            </span>
+                                            <span class="badge verified">"E2EE"</span>
                                         </div>
                                     </div>
                                 </button>

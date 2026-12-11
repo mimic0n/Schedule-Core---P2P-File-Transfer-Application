@@ -851,7 +851,10 @@ async fn build_local_hello(display_name: &Arc<RwLock<String>>) -> Hello {
     Hello {
         version: PROTOCOL_VERSION,
         display_name: name,
-        capabilities: 0,
+        capabilities: shared::limits::CAP_FOLDER_TRANSFER
+            | shared::limits::CAP_GROUP_CHAT
+            | shared::limits::CAP_MULTI_DEVICE_SYNC
+            | shared::limits::CAP_APP_E2EE,
     }
 }
 

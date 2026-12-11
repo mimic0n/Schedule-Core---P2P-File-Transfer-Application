@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::hlc::Hlc;
 use crate::limits::{
-    DEFAULT_AUTO_ACCEPT_MAX_BYTES, DEFAULT_MAX_CONCURRENT_TRANSFERS, DEFAULT_MAX_FILE_SIZE_BYTES,
+    DEFAULT_AUTO_ACCEPT_MAX_BYTES, DEFAULT_DOWNLOAD_LIMIT_KBPS, DEFAULT_MAX_CONCURRENT_TRANSFERS,
+    DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_UPLOAD_LIMIT_KBPS,
 };
 
 /// Stable error codes returned to the UI for i18n mapping (SPEC §11.3).
@@ -179,6 +180,62 @@ pub struct TransferInfo {
     pub error: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// Optional hex-encoded `BatchId` grouping multi-recipient or folder transfers (SPEC §19.1).
+    #[serde(default)]
+    pub batch_id: Option<String>,
+    /// Optional sanitized POSIX relative path inside a folder transfer (SPEC §19.1).
+    #[serde(default)]
+    pub relative_path: Option<String>,
+}
+
+/// Result returned when initiating a multi-recipient or folder batch transfer (SPEC §19.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchTransferResult {
+    pub batch_id: String,
+    pub transfer_ids: Vec<String>,
+}
+
+/// Result returned by `check_update` IPC command (SPEC §19.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub available: bool,
+    pub version: Option<String>,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+    /// `false` when the build was packaged without a Minisign public key.
+    pub configured: bool,
+}
+
+/// Linked device record for multi-device management UI (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub account_id: String,
+    pub is_local: bool,
+    pub revoked: bool,
+    pub issued_at_ms: u64,
+}
+
+/// Group conversation view model (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInfo {
+    pub group_id: String,
+    pub name: String,
+    pub members: Vec<String>,
+    pub created_at_ms: u64,
+}
+
+/// Group chat message view model (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupMessageInfo {
+    pub group_id: String,
+    pub msg_id: String,
+    pub sender_device_id: String,
+    pub from_me: bool,
+    pub hlc: Hlc,
+    pub body: String,
+    pub created_at_ms: u64,
 }
 
 /// Throttled transfer progress event payload (max 10 Hz per transfer, SPEC §8.7).
@@ -211,6 +268,9 @@ pub mod event_names {
     pub const TRANSFER_OFFER_RECEIVED: &str = "transfer_offer_received";
     pub const TRANSFER_PROGRESS: &str = "transfer_progress";
     pub const TRANSFER_STATE_CHANGED: &str = "transfer_state_changed";
+    pub const GROUP_MESSAGE_RECEIVED: &str = "group_message_received";
+    pub const GROUP_UPDATED: &str = "group_updated";
+    pub const DEVICE_SYNC_APPLIED: &str = "device_sync_applied";
     pub const APP_ERROR: &str = "app_error";
 }
 
@@ -249,7 +309,7 @@ pub enum Language {
     En,
 }
 
-/// Application settings persisted in SQLite `settings` table (SPEC §13).
+/// Application settings persisted in SQLite `settings` table (SPEC §13, §19.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub download_dir: String,
@@ -261,6 +321,12 @@ pub struct Settings {
     pub custom_relay_url: Option<String>,
     pub language: Language,
     pub minimize_to_tray: bool,
+    /// Upload bandwidth limit in KiB/s (`0` = unlimited, SPEC §19.1).
+    #[serde(default)]
+    pub upload_limit_kbps: u64,
+    /// Download bandwidth limit in KiB/s (`0` = unlimited, SPEC §19.1).
+    #[serde(default)]
+    pub download_limit_kbps: u64,
 }
 
 impl Default for Settings {
@@ -275,6 +341,8 @@ impl Default for Settings {
             custom_relay_url: None,
             language: Language::System,
             minimize_to_tray: true,
+            upload_limit_kbps: DEFAULT_UPLOAD_LIMIT_KBPS,
+            download_limit_kbps: DEFAULT_DOWNLOAD_LIMIT_KBPS,
         }
     }
 }

@@ -48,10 +48,22 @@ pub fn TransferTray() -> impl IntoView {
                         );
                         let width_style = format!("width: {pct}%;");
 
+                        let display_name = tr
+                            .relative_path
+                            .clone()
+                            .unwrap_or_else(|| tr.file_name.clone());
+                        let batch_tag = tr
+                            .batch_id
+                            .as_deref()
+                            .map(|b| format!("#{}", &b[..b.len().min(6)]));
+
                         view! {
                             <div class="transfer-row">
                                 <div class="transfer-top">
-                                    <span class="transfer-name">{tr.file_name}</span>
+                                    <span class="transfer-name">
+                                        {display_name}
+                                        {batch_tag.map(|tag| view! { <span class="badge" style="margin-left: 6px;">{tag}</span> })}
+                                    </span>
                                     <span class="badge">
                                         {move || state.locale().transfer_state_label(tr_state)}
                                         " (" {pct} "%)"

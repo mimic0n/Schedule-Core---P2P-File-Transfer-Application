@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, params};
 use rusqlite_migration::{M, Migrations};
 use shared::hlc::Hlc;
-use shared::ids::{MsgId, PeerId, TransferId, to_hex};
+use shared::ids::{
+    AccountId, BatchId, DeviceId, EventId, GroupId, MsgId, PeerId, TransferId, to_hex,
+};
 use shared::ui_types::{MessageStatus, Settings, TransferState, TrustLevel};
 use shared::wire::merge_block_ranges;
 use zeroize::Zeroizing;
@@ -18,6 +20,9 @@ use zeroize::Zeroizing;
 use crate::error::StoreError;
 
 const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
+const MIGRATION_0002_TRANSFER_GROUPS: &str = include_str!("migrations/0002_transfer_groups.sql");
+const MIGRATION_0003_GROUPS_AND_DEVICES: &str =
+    include_str!("migrations/0003_groups_and_devices.sql");
 
 /// Stored contact row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +75,42 @@ pub struct TransferRecord {
     pub error: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    pub batch_id: Option<BatchId>,
+    pub relative_path: Option<String>,
+}
+
+/// Stored linked/known device certificate row (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceRecord {
+    pub device_id: DeviceId,
+    pub account_id: AccountId,
+    pub x25519_pub: [u8; 32],
+    pub cert_blob: Vec<u8>,
+    pub revoked: bool,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+/// Stored group conversation metadata and member list (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRecord {
+    pub group_id: GroupId,
+    pub name: String,
+    pub creator_device_id: DeviceId,
+    pub members: Vec<DeviceId>,
+    pub created_at_ms: u64,
+}
+
+/// Stored group chat message row (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMessageRecord {
+    pub group_id: GroupId,
+    pub msg_id: MsgId,
+    pub sender_device_id: DeviceId,
+    pub from_me: bool,
+    pub hlc: Hlc,
+    pub body: String,
+    pub created_at_ms: u64,
 }
 
 /// Thread-safe handle to the encrypted SQLite/SQLCipher database.
@@ -921,15 +962,18 @@ impl Store {
             conn.execute(
                 "INSERT INTO transfers
                     (transfer_id, peer_id, outgoing, file_name, size, sha256, block_size,
-                     state, local_path, src_mtime, blocks_done, error, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     state, local_path, src_mtime, blocks_done, error, created_at_ms, updated_at_ms,
+                     batch_id, relative_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(transfer_id) DO UPDATE SET
                     state = excluded.state,
                     local_path = excluded.local_path,
                     src_mtime = excluded.src_mtime,
                     blocks_done = excluded.blocks_done,
                     error = excluded.error,
-                    updated_at_ms = excluded.updated_at_ms",
+                    updated_at_ms = excluded.updated_at_ms,
+                    batch_id = COALESCE(excluded.batch_id, transfers.batch_id),
+                    relative_path = COALESCE(excluded.relative_path, transfers.relative_path)",
                 params![
                     tr.transfer_id.as_slice(),
                     tr.peer_id.as_slice(),
@@ -945,6 +989,8 @@ impl Store {
                     tr.error,
                     u64_to_i64(tr.created_at_ms)?,
                     u64_to_i64(tr.updated_at_ms)?,
+                    tr.batch_id.as_ref().map(|b| b.as_slice()),
+                    tr.relative_path,
                 ],
             )?;
             Ok(())
@@ -960,7 +1006,8 @@ impl Store {
             let row = conn
                 .query_row(
                     "SELECT transfer_id, peer_id, outgoing, file_name, size, sha256, block_size,
-                            state, local_path, src_mtime, blocks_done, error, created_at_ms, updated_at_ms
+                            state, local_path, src_mtime, blocks_done, error, created_at_ms, updated_at_ms,
+                            batch_id, relative_path
                      FROM transfers WHERE transfer_id = ?1",
                     params![transfer_id.as_slice()],
                     |r| {
@@ -979,6 +1026,8 @@ impl Store {
                             r.get::<_, Option<String>>(11)?,
                             r.get::<_, i64>(12)?,
                             r.get::<_, i64>(13)?,
+                            r.get::<_, Option<Vec<u8>>>(14)?,
+                            r.get::<_, Option<String>>(15)?,
                         ))
                     },
                 )
@@ -1087,7 +1136,8 @@ impl Store {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT transfer_id, peer_id, outgoing, file_name, size, sha256, block_size,
-                        state, local_path, src_mtime, blocks_done, error, created_at_ms, updated_at_ms
+                        state, local_path, src_mtime, blocks_done, error, created_at_ms, updated_at_ms,
+                        batch_id, relative_path
                  FROM transfers
                  ORDER BY created_at_ms DESC",
             )?;
@@ -1107,6 +1157,8 @@ impl Store {
                     r.get::<_, Option<String>>(11)?,
                     r.get::<_, i64>(12)?,
                     r.get::<_, i64>(13)?,
+                    r.get::<_, Option<Vec<u8>>>(14)?,
+                    r.get::<_, Option<String>>(15)?,
                 ))
             })?;
             let mut out = Vec::new();
@@ -1114,6 +1166,357 @@ impl Store {
                 out.push(parse_transfer_row(item?)?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    // -------------------------------------------------------------------------
+    // Devices, Groups, Group Messages, Crypto Sessions & Sync Events (SPEC §19.3)
+    // -------------------------------------------------------------------------
+
+    pub async fn upsert_device(&self, dev: DeviceRecord) -> Result<(), StoreError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO devices
+                    (device_id, account_id, x25519_pub, cert_blob, revoked, issued_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    x25519_pub = excluded.x25519_pub,
+                    cert_blob = excluded.cert_blob,
+                    revoked = MAX(devices.revoked, excluded.revoked),
+                    issued_at_ms = excluded.issued_at_ms,
+                    expires_at_ms = excluded.expires_at_ms",
+                params![
+                    dev.device_id.as_slice(),
+                    dev.account_id.as_slice(),
+                    dev.x25519_pub.as_slice(),
+                    dev.cert_blob,
+                    i64::from(dev.revoked),
+                    u64_to_i64(dev.issued_at_ms)?,
+                    u64_to_i64(dev.expires_at_ms)?,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_device(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Option<DeviceRecord>, StoreError> {
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT device_id, account_id, x25519_pub, cert_blob, revoked, issued_at_ms, expires_at_ms
+                     FROM devices WHERE device_id = ?1",
+                    params![device_id.as_slice()],
+                    |r| {
+                        Ok((
+                            r.get::<_, Vec<u8>>(0)?,
+                            r.get::<_, Vec<u8>>(1)?,
+                            r.get::<_, Vec<u8>>(2)?,
+                            r.get::<_, Vec<u8>>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            row.map(parse_device_row).transpose()
+        })
+        .await
+    }
+
+    pub async fn list_devices_by_account(
+        &self,
+        account_id: AccountId,
+    ) -> Result<Vec<DeviceRecord>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT device_id, account_id, x25519_pub, cert_blob, revoked, issued_at_ms, expires_at_ms
+                 FROM devices WHERE account_id = ?1 ORDER BY issued_at_ms ASC",
+            )?;
+            let rows = stmt.query_map(params![account_id.as_slice()], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(parse_device_row(item?)?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn mark_device_revoked(&self, device_id: DeviceId) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE devices SET revoked = 1 WHERE device_id = ?1",
+                params![device_id.as_slice()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn upsert_group(&self, group: GroupRecord) -> Result<(), StoreError> {
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO groups (group_id, name, creator_device_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(group_id) DO UPDATE SET name = excluded.name",
+                params![
+                    group.group_id.as_slice(),
+                    group.name,
+                    group.creator_device_id.as_slice(),
+                    u64_to_i64(group.created_at_ms)?,
+                ],
+            )?;
+            {
+                let mut stmt = tx.prepare(
+                    "INSERT OR IGNORE INTO group_members (group_id, device_id, added_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                )?;
+                let added_at = u64_to_i64(group.created_at_ms)?;
+                for member in &group.members {
+                    stmt.execute(params![
+                        group.group_id.as_slice(),
+                        member.as_slice(),
+                        added_at
+                    ])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_group(&self, group_id: GroupId) -> Result<Option<GroupRecord>, StoreError> {
+        self.with_conn(move |conn| {
+            let row: Option<(Vec<u8>, String, Vec<u8>, i64)> = conn
+                .query_row(
+                    "SELECT group_id, name, creator_device_id, created_at_ms
+                     FROM groups WHERE group_id = ?1",
+                    params![group_id.as_slice()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((gid_raw, name, creator_raw, created_at_ms)) = row else {
+                return Ok(None);
+            };
+            let mut mstmt = conn.prepare(
+                "SELECT device_id FROM group_members WHERE group_id = ?1 ORDER BY added_at_ms ASC",
+            )?;
+            let mrows =
+                mstmt.query_map(params![group_id.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+            let mut members = Vec::new();
+            for m in mrows {
+                members.push(slice_to_fixed::<32>(&m?, "group_members.device_id")?);
+            }
+            Ok(Some(GroupRecord {
+                group_id: slice_to_fixed::<16>(&gid_raw, "groups.group_id")?,
+                name,
+                creator_device_id: slice_to_fixed::<32>(&creator_raw, "groups.creator_device_id")?,
+                members,
+                created_at_ms: i64_to_u64(created_at_ms, "groups.created_at_ms")?,
+            }))
+        })
+        .await
+    }
+
+    pub async fn list_groups(&self) -> Result<Vec<GroupRecord>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT group_id, name, creator_device_id, created_at_ms
+                 FROM groups ORDER BY created_at_ms DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            let mut base = Vec::new();
+            for item in rows {
+                base.push(item?);
+            }
+            let mut out = Vec::with_capacity(base.len());
+            for (gid_raw, name, creator_raw, created_at_ms) in base {
+                let mut mstmt = conn.prepare(
+                    "SELECT device_id FROM group_members WHERE group_id = ?1 ORDER BY added_at_ms ASC",
+                )?;
+                let mrows = mstmt.query_map(params![gid_raw.as_slice()], |r| r.get::<_, Vec<u8>>(0))?;
+                let mut members = Vec::new();
+                for m in mrows {
+                    members.push(slice_to_fixed::<32>(&m?, "group_members.device_id")?);
+                }
+                out.push(GroupRecord {
+                    group_id: slice_to_fixed::<16>(&gid_raw, "groups.group_id")?,
+                    name,
+                    creator_device_id: slice_to_fixed::<32>(
+                        &creator_raw,
+                        "groups.creator_device_id",
+                    )?,
+                    members,
+                    created_at_ms: i64_to_u64(created_at_ms, "groups.created_at_ms")?,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Inserts a group message idempotently by `UNIQUE(group_id, msg_id)`.
+    /// Returns `true` if inserted, `false` if already present.
+    pub async fn insert_group_message_idempotent(
+        &self,
+        msg: GroupMessageRecord,
+    ) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "INSERT OR IGNORE INTO group_messages
+                    (group_id, msg_id, sender_device_id, from_me, hlc_wall_ms, hlc_counter, body, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    msg.group_id.as_slice(),
+                    msg.msg_id.as_slice(),
+                    msg.sender_device_id.as_slice(),
+                    i64::from(msg.from_me),
+                    u64_to_i64(msg.hlc.wall_ms)?,
+                    i64::from(msg.hlc.counter),
+                    msg.body,
+                    u64_to_i64(msg.created_at_ms)?,
+                ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    pub async fn list_group_messages(
+        &self,
+        group_id: GroupId,
+        limit: u32,
+    ) -> Result<Vec<GroupMessageRecord>, StoreError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT group_id, msg_id, sender_device_id, from_me, hlc_wall_ms, hlc_counter, body, created_at_ms
+                 FROM group_messages
+                 WHERE group_id = ?1
+                 ORDER BY hlc_wall_ms DESC, hlc_counter DESC, msg_id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![group_id.as_slice(), i64::from(limit)], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                let (gid, mid, sender, from_me, wall, cnt, body, created) = item?;
+                out.push(GroupMessageRecord {
+                    group_id: slice_to_fixed::<16>(&gid, "group_messages.group_id")?,
+                    msg_id: slice_to_fixed::<16>(&mid, "group_messages.msg_id")?,
+                    sender_device_id: slice_to_fixed::<32>(
+                        &sender,
+                        "group_messages.sender_device_id",
+                    )?,
+                    from_me: from_me != 0,
+                    hlc: Hlc::new(
+                        i64_to_u64(wall, "group_messages.hlc_wall_ms")?,
+                        i64_to_u32(cnt, "group_messages.hlc_counter")?,
+                    ),
+                    body,
+                    created_at_ms: i64_to_u64(created, "group_messages.created_at_ms")?,
+                });
+            }
+            out.reverse();
+            Ok(out)
+        })
+        .await
+    }
+
+    pub async fn upsert_crypto_session(
+        &self,
+        session_key: String,
+        state_blob: Vec<u8>,
+        updated_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO crypto_sessions (session_key, state_blob, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_key) DO UPDATE SET
+                    state_blob = excluded.state_blob,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![session_key, state_blob, u64_to_i64(updated_at_ms)?],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_crypto_session(
+        &self,
+        session_key: String,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.with_conn(move |conn| {
+            let blob = conn
+                .query_row(
+                    "SELECT state_blob FROM crypto_sessions WHERE session_key = ?1",
+                    params![session_key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(blob)
+        })
+        .await
+    }
+
+    /// Records a multi-device sync event idempotently. Returns `true` if newly applied.
+    pub async fn record_sync_event_idempotent(
+        &self,
+        event_id: EventId,
+        origin_device_id: DeviceId,
+        hlc: Hlc,
+        applied_at_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "INSERT OR IGNORE INTO sync_events
+                    (event_id, origin_device_id, hlc_wall_ms, hlc_counter, applied_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    event_id.as_slice(),
+                    origin_device_id.as_slice(),
+                    u64_to_i64(hlc.wall_ms)?,
+                    i64::from(hlc.counter),
+                    u64_to_i64(applied_at_ms)?,
+                ],
+            )?;
+            Ok(changed > 0)
         })
         .await
     }
@@ -1150,7 +1553,11 @@ fn configure_and_migrate(
     }
 
     // 4. Run versioned schema migrations.
-    let migrations = Migrations::new(vec![M::up(MIGRATION_0001_INIT)]);
+    let migrations = Migrations::new(vec![
+        M::up(MIGRATION_0001_INIT),
+        M::up(MIGRATION_0002_TRANSFER_GROUPS),
+        M::up(MIGRATION_0003_GROUPS_AND_DEVICES),
+    ]);
     migrations.to_latest(conn)?;
     Ok(())
 }
@@ -1323,6 +1730,8 @@ type TransferTuple = (
     Option<String>,
     i64,
     i64,
+    Option<Vec<u8>>,
+    Option<String>,
 );
 
 fn parse_transfer_row(row: TransferTuple) -> Result<TransferRecord, StoreError> {
@@ -1341,6 +1750,8 @@ fn parse_transfer_row(row: TransferTuple) -> Result<TransferRecord, StoreError> 
         error,
         created_at_ms,
         updated_at_ms,
+        batch_id_raw,
+        relative_path,
     ) = row;
     Ok(TransferRecord {
         transfer_id: slice_to_fixed::<16>(&tid_raw, "transfers.transfer_id")?,
@@ -1359,6 +1770,26 @@ fn parse_transfer_row(row: TransferTuple) -> Result<TransferRecord, StoreError> 
         error,
         created_at_ms: i64_to_u64(created_at_ms, "transfers.created_at_ms")?,
         updated_at_ms: i64_to_u64(updated_at_ms, "transfers.updated_at_ms")?,
+        batch_id: batch_id_raw
+            .as_deref()
+            .map(|b| slice_to_fixed::<16>(b, "transfers.batch_id"))
+            .transpose()?,
+        relative_path,
+    })
+}
+
+type DeviceTuple = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, i64, i64, i64);
+
+fn parse_device_row(row: DeviceTuple) -> Result<DeviceRecord, StoreError> {
+    let (dev_raw, acct_raw, x_raw, cert_blob, revoked, issued, expires) = row;
+    Ok(DeviceRecord {
+        device_id: slice_to_fixed::<32>(&dev_raw, "devices.device_id")?,
+        account_id: slice_to_fixed::<32>(&acct_raw, "devices.account_id")?,
+        x25519_pub: slice_to_fixed::<32>(&x_raw, "devices.x25519_pub")?,
+        cert_blob,
+        revoked: revoked != 0,
+        issued_at_ms: i64_to_u64(issued, "devices.issued_at_ms")?,
+        expires_at_ms: i64_to_u64(expires, "devices.expires_at_ms")?,
     })
 }
 
@@ -1579,6 +2010,8 @@ mod tests {
             error: None,
             created_at_ms: 3_000,
             updated_at_ms: 3_000,
+            batch_id: None,
+            relative_path: None,
         };
         store
             .upsert_transfer(transfer)

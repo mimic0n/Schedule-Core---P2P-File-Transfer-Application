@@ -6,9 +6,9 @@ use std::collections::HashMap;
 
 use leptos::prelude::*;
 use shared::ui_types::{
-    ContactInfo, IdentityInfo, MessageInfo, MessageStatusChangedEvent, PairingRequestInfo,
-    PeerStatusChangedEvent, SafetyNumberInfo, Settings, TransferInfo, TransferProgress,
-    TransferStateChangedEvent, UiError, event_names,
+    ContactInfo, DeviceInfo, GroupInfo, GroupMessageInfo, IdentityInfo, MessageInfo,
+    MessageStatusChangedEvent, PairingRequestInfo, PeerStatusChangedEvent, SafetyNumberInfo,
+    Settings, TransferInfo, TransferProgress, TransferStateChangedEvent, UiError, event_names,
 };
 use wasm_bindgen_futures::spawn_local;
 
@@ -34,6 +34,9 @@ pub enum ActiveModal {
         info: SafetyNumberInfo,
     },
     Settings,
+    MultiSend,
+    CreateGroup,
+    LinkedDevices,
 }
 
 /// Central reactive UI state provided via Leptos context.
@@ -44,6 +47,10 @@ pub struct AppUiState {
     pub selected_peer: RwSignal<Option<String>>,
     pub messages: RwSignal<Vec<MessageInfo>>,
     pub has_more_messages: RwSignal<bool>,
+    pub groups: RwSignal<Vec<GroupInfo>>,
+    pub selected_group: RwSignal<Option<String>>,
+    pub group_messages: RwSignal<Vec<GroupMessageInfo>>,
+    pub linked_devices: RwSignal<Vec<DeviceInfo>>,
     pub transfers: RwSignal<Vec<TransferInfo>>,
     pub transfer_speeds: RwSignal<HashMap<String, LiveSpeed>>,
     pub settings: RwSignal<Settings>,
@@ -68,6 +75,10 @@ impl AppUiState {
             selected_peer: RwSignal::new(None),
             messages: RwSignal::new(Vec::new()),
             has_more_messages: RwSignal::new(false),
+            groups: RwSignal::new(Vec::new()),
+            selected_group: RwSignal::new(None),
+            group_messages: RwSignal::new(Vec::new()),
+            linked_devices: RwSignal::new(Vec::new()),
             transfers: RwSignal::new(Vec::new()),
             transfer_speeds: RwSignal::new(HashMap::new()),
             settings: RwSignal::new(Settings::default()),
@@ -107,6 +118,8 @@ impl AppUiState {
                 self.settings.set(s);
             }
             self.refresh_contacts().await;
+            self.refresh_groups().await;
+            self.refresh_linked_devices().await;
             self.refresh_transfers().await;
         });
 
@@ -220,13 +233,13 @@ impl AppUiState {
             self.show_error(err);
         });
 
-        // 9. Tauri native drag-and-drop (paths only, Zero-OOM, SPEC §11.3)
+        // 9. Tauri native drag-and-drop (paths only, supports files & folders, Zero-OOM, SPEC §11.3, §19.1)
         ipc::listen_event::<DragDropPayload, _>("tauri://drag-drop", move |payload| {
             if let Some(peer_id) = self.selected_peer.get_untracked() {
                 for path in payload.paths {
                     let pid = peer_id.clone();
                     spawn_local(async move {
-                        match ipc::offer_file(pid, path).await {
+                        match ipc::offer_path(pid, path).await {
                             Ok(_) => self.refresh_transfers().await,
                             Err(err) => self.show_error(err),
                         }
@@ -234,11 +247,54 @@ impl AppUiState {
                 }
             }
         });
+
+        // 10. Stage 11 group & multi-device sync events
+        ipc::listen_event::<GroupInfo, _>(event_names::GROUP_UPDATED, move |group| {
+            self.groups.update(|list| {
+                if let Some(existing) = list.iter_mut().find(|g| g.group_id == group.group_id) {
+                    *existing = group;
+                } else {
+                    list.insert(0, group);
+                }
+            });
+        });
+
+        ipc::listen_event::<GroupMessageInfo, _>(event_names::GROUP_MESSAGE_RECEIVED, move |msg| {
+            if self.selected_group.get_untracked().as_deref() == Some(msg.group_id.as_str()) {
+                self.group_messages.update(|list| {
+                    if !list.iter().any(|m| m.msg_id == msg.msg_id) {
+                        list.push(msg);
+                    }
+                });
+            }
+        });
+
+        ipc::listen_event::<usize, _>(event_names::DEVICE_SYNC_APPLIED, move |_| {
+            spawn_local(async move {
+                self.refresh_contacts().await;
+                self.refresh_groups().await;
+                self.refresh_linked_devices().await;
+            });
+        });
     }
 
     pub async fn refresh_contacts(self) {
         match ipc::list_contacts().await {
             Ok(list) => self.contacts.set(list),
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub async fn refresh_groups(self) {
+        match ipc::list_groups().await {
+            Ok(list) => self.groups.set(list),
+            Err(err) => self.show_error(err),
+        }
+    }
+
+    pub async fn refresh_linked_devices(self) {
+        match ipc::list_linked_devices().await {
+            Ok(list) => self.linked_devices.set(list),
             Err(err) => self.show_error(err),
         }
     }
@@ -250,7 +306,20 @@ impl AppUiState {
         }
     }
 
+    pub fn select_group(self, group_id: String) {
+        self.selected_peer.set(None);
+        self.selected_group.set(Some(group_id.clone()));
+        self.group_messages.set(Vec::new());
+        spawn_local(async move {
+            match ipc::list_group_messages(group_id, 100).await {
+                Ok(msgs) => self.group_messages.set(msgs),
+                Err(err) => self.show_error(err),
+            }
+        });
+    }
+
     pub fn select_peer(self, peer_id: String) {
+        self.selected_group.set(None);
         self.selected_peer.set(Some(peer_id.clone()));
         self.messages.set(Vec::new());
         self.has_more_messages.set(false);

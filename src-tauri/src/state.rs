@@ -201,13 +201,15 @@ pub async fn init_node_for_app_dir(
     let endpoint =
         EndpointConfig::production(settings.mdns_enabled, settings.custom_relay_url.as_deref())?;
 
-    let (node, rx) = Node::start(
+    let (node, rx) = Node::start_with_secrets(
         identity,
         store,
         NodeConfig {
             display_name,
             endpoint,
         },
+        Arc::new(OsKeyringStore),
+        keyring_service.to_owned(),
     )
     .await?;
 

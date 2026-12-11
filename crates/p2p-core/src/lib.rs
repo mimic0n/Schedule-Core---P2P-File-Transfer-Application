@@ -5,9 +5,12 @@
 //! Exposes the headless [`Node`] API and [`NodeEvent`] stream independent of Tauri/UI.
 
 pub mod chat;
+pub mod crypto;
 pub mod error;
 pub mod files;
+pub mod group_sync;
 pub mod identity;
+pub mod mailbox;
 pub mod net;
 pub mod store;
 pub mod testing;
@@ -24,9 +27,11 @@ use iroh::EndpointAddr;
 use iroh::endpoint::{RecvStream, SendStream};
 use rand::Rng;
 use shared::ids::{
-    MsgId, PeerId, TicketId, TransferId, new_msg_id, new_transfer_id, short_peer_id, to_hex,
+    AccountId, BatchId, DeviceId, GroupId, MsgId, PeerId, TicketId, TransferId, new_batch_id,
+    new_msg_id, new_transfer_id, short_peer_id, to_hex,
 };
 use shared::limits::{
+    CAP_APP_E2EE, CAP_FOLDER_TRANSFER, CAP_GROUP_CHAT, CAP_MULTI_DEVICE_SYNC,
     DEFAULT_MAX_CONCURRENT_TRANSFERS, FILE_BLOCK_SIZE, MAX_DISPLAY_NAME_BYTES, PROTOCOL_VERSION,
 };
 use shared::ui_types::{
@@ -34,27 +39,36 @@ use shared::ui_types::{
     TransferState, TrustLevel,
 };
 use shared::wire::{
-    Ack, AckKind, ByeReason, CancelReason, ChatMsg, CloseCode, ControlMsg, FailReason,
-    FileDecision, FileOffer, FileResult, FileStreamHeader, Hello, RejectReason,
+    Ack, AckKind, BatchFileOffer, ByeReason, CancelReason, ChatMsg, CloseCode, ControlMsg,
+    DeviceCertificate, DeviceRevocation, E2eeEnvelope, FailReason, FileDecision, FileOffer,
+    FileResult, FileStreamHeader, FolderOffer, Hello, RejectReason, SyncEventPayload,
 };
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::outbox::{OutboxConfig, flush_peer_outbox};
 use crate::chat::service::ChatService;
+use crate::crypto::{AccountIdentity, DeviceX25519Key};
 use crate::error::{CoreError, FileError, NetError, TrustError};
+use crate::files::bandwidth::BandwidthLimiter;
+use crate::files::folder::scan_folder;
 use crate::files::hashing::{FileHashCache, hash_file_streaming, inspect_regular_file};
-use crate::files::receiver::{ReceiverTransferSpec, receive_file_blocks_after_header};
-use crate::files::sanitize::{part_file_path, sanitize_filename};
-use crate::files::sender::{SenderTransferSpec, stream_file_blocks};
-use crate::identity::LocalIdentity;
+use crate::files::receiver::{ReceiverTransferSpec, receive_file_blocks_after_header_with_limiter};
+use crate::files::sanitize::{part_file_path, sanitize_filename, sanitize_relative_path};
+use crate::files::sender::{SenderTransferSpec, stream_file_blocks_with_limiter};
+use crate::group_sync::{DeviceLinkBundle, GroupSyncService, ProcessedE2eeOutcome};
+use crate::identity::{LocalIdentity, SecretStore};
+use crate::mailbox::UntrustedMailbox;
 use crate::net::codec::{read_file_frame, write_file_frame};
 use crate::net::endpoint::{EndpointConfig, P2pEndpoint, close_connection, endpoint_id_to_peer_id};
 use crate::net::session::{
     PAIRING_APPROVAL_TIMEOUT, PeerSessionHandle, SessionEvent, SessionState,
     perform_outgoing_pairing, read_incoming_pairing_request, spawn_peer_session,
 };
-use crate::store::{ContactRecord, MessageRecord, Store, TransferRecord};
+use crate::store::{
+    ContactRecord, DeviceRecord, GroupMessageRecord, GroupRecord, MessageRecord, Store,
+    TransferRecord,
+};
 use crate::trust::{PairingTicket, build_safety_number_info, render_qr_svg};
 
 /// Configuration for starting a headless [`Node`].
@@ -102,6 +116,11 @@ pub enum NodeEvent {
         peer_id: PeerId,
         send: SendStream,
         recv: RecvStream,
+    },
+    GroupMessageReceived(GroupMessageRecord),
+    GroupUpdated(GroupRecord),
+    DeviceSyncApplied {
+        count: usize,
     },
 }
 
@@ -173,6 +192,20 @@ impl std::fmt::Debug for NodeEvent {
                 .debug_struct("IncomingFileStream")
                 .field("peer", &short_peer_id(peer_id))
                 .finish(),
+            Self::GroupMessageReceived(rec) => f
+                .debug_struct("GroupMessageReceived")
+                .field("group", &to_hex(&rec.group_id[..4]))
+                .field("sender", &short_peer_id(&rec.sender_device_id))
+                .finish(),
+            Self::GroupUpdated(rec) => f
+                .debug_struct("GroupUpdated")
+                .field("group", &to_hex(&rec.group_id[..4]))
+                .field("members", &rec.members.len())
+                .finish(),
+            Self::DeviceSyncApplied { count } => f
+                .debug_struct("DeviceSyncApplied")
+                .field("count", count)
+                .finish(),
         }
     }
 }
@@ -182,8 +215,11 @@ struct NodeInner {
     endpoint: P2pEndpoint,
     store: Store,
     chat: ChatService,
+    group_sync: GroupSyncService,
     outbox_flush_lock: Mutex<()>,
     file_hash_cache: Mutex<FileHashCache>,
+    upload_limiter: Arc<BandwidthLimiter>,
+    download_limiter: Arc<BandwidthLimiter>,
     active_transfers: Mutex<HashMap<TransferId, CancellationToken>>,
     transfer_semaphore: Arc<Semaphore>,
     display_name: Arc<RwLock<String>>,
@@ -216,24 +252,86 @@ impl Node {
         store: Store,
         config: NodeConfig,
     ) -> Result<(Self, mpsc::Receiver<NodeEvent>), CoreError> {
+        Self::start_internal(identity, store, config, None).await
+    }
+
+    /// Starts the P2P node with persistent [`AccountIdentity`] and [`DeviceX25519Key`]
+    /// stored in `secret_store` under `keyring_service` so multi-device links and Double Ratchet
+    /// identity keys survive restarts (SPEC §9.4, §19.3).
+    pub async fn start_with_secrets(
+        identity: LocalIdentity,
+        store: Store,
+        config: NodeConfig,
+        secret_store: Arc<dyn SecretStore>,
+        keyring_service: String,
+    ) -> Result<(Self, mpsc::Receiver<NodeEvent>), CoreError> {
+        Self::start_internal(
+            identity,
+            store,
+            config,
+            Some((secret_store, keyring_service)),
+        )
+        .await
+    }
+
+    async fn start_internal(
+        identity: LocalIdentity,
+        store: Store,
+        config: NodeConfig,
+        secret_persistence: Option<(Arc<dyn SecretStore>, String)>,
+    ) -> Result<(Self, mpsc::Receiver<NodeEvent>), CoreError> {
         validate_display_name(&config.display_name)?;
 
+        let signing_seed = identity.secret_seed_bytes();
         let endpoint = P2pEndpoint::bind(&identity, config.endpoint).await?;
         let peer_id = endpoint.peer_id();
         let display_name = Arc::new(RwLock::new(config.display_name));
         let chat = ChatService::new(store.clone(), OutboxConfig::default()).await?;
+        let group_sync = match secret_persistence {
+            Some((secret_store, keyring_service)) => {
+                let account = AccountIdentity::load_or_create_with_service(
+                    secret_store.as_ref(),
+                    &keyring_service,
+                )?;
+                let device_x25519 = DeviceX25519Key::load_or_create_with_service(
+                    secret_store.as_ref(),
+                    &keyring_service,
+                )?;
+                GroupSyncService::new_with_keys(
+                    peer_id,
+                    signing_seed,
+                    account,
+                    device_x25519,
+                    Some((secret_store, keyring_service)),
+                    store.clone(),
+                )
+                .await?
+            }
+            None => GroupSyncService::new(peer_id, signing_seed, store.clone()).await?,
+        };
 
         let (node_event_tx, node_event_rx) = mpsc::channel(256);
         let (session_event_tx, session_event_rx) = mpsc::channel(256);
         let shutdown = CancellationToken::new();
+
+        let initial_settings = store.load_settings().await.unwrap_or_default();
+        let upload_limiter = Arc::new(BandwidthLimiter::from_kbps(
+            initial_settings.upload_limit_kbps,
+        ));
+        let download_limiter = Arc::new(BandwidthLimiter::from_kbps(
+            initial_settings.download_limit_kbps,
+        ));
 
         let inner = Arc::new(NodeInner {
             peer_id,
             endpoint,
             store,
             chat,
+            group_sync,
             outbox_flush_lock: Mutex::new(()),
             file_hash_cache: Mutex::new(FileHashCache::new()),
+            upload_limiter,
+            download_limiter,
             active_transfers: Mutex::new(HashMap::new()),
             transfer_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_TRANSFERS)),
             display_name,
@@ -486,6 +584,23 @@ impl Node {
         let _ = handle.trigger_reconnect().await;
         flush_peer_outbox_inner(&self.inner, peer_id).await;
 
+        // Replicate outgoing message to other linked devices (Self-Group E2EE sync, SPEC §19.3).
+        let _ = broadcast_sync_event_inner(
+            &self.inner,
+            record.hlc,
+            SyncEventPayload::DirectMessage {
+                peer_id,
+                msg_id: record.msg_id,
+                from_me: true,
+                seq: record.seq,
+                hlc: record.hlc,
+                body: record.body,
+                reply_to: record.reply_to,
+                created_at_ms: record.created_at_ms,
+            },
+        )
+        .await;
+
         Ok(record.msg_id)
     }
 
@@ -523,6 +638,15 @@ impl Node {
                         .await;
                 }
             }
+            let _ = broadcast_sync_event_inner(
+                &self.inner,
+                shared::hlc::Hlc::new(now_unix_ms(), 0),
+                SyncEventPayload::ReadReceipt {
+                    peer_id,
+                    up_to_msg_id,
+                },
+            )
+            .await;
         }
         Ok(count)
     }
@@ -558,6 +682,13 @@ impl Node {
     // File Transfers (SPEC §8.4–§8.6, §11.1)
     // -------------------------------------------------------------------------
 
+    /// Hot-reloads the shared upload and download bandwidth limits in KiB/s (`0` = unlimited)
+    /// without interrupting active transfers (SPEC §19.1).
+    pub fn set_bandwidth_limits(&self, upload_kbps: u64, download_kbps: u64) {
+        self.inner.upload_limiter.set_limit_kbps(upload_kbps);
+        self.inner.download_limiter.set_limit_kbps(download_kbps);
+    }
+
     /// Prepares a local file (streaming SHA-256 with `(path, size, mtime)` cache), persists
     /// the outgoing transfer in SQLite, and sends `FileOffer` to `peer_id`.
     pub async fn offer_file(
@@ -565,10 +696,165 @@ impl Node {
         peer_id: PeerId,
         path: impl AsRef<Path>,
     ) -> Result<TransferId, CoreError> {
+        self.offer_file_internal(peer_id, path.as_ref(), None, None)
+            .await
+    }
+
+    /// Offers one or more regular files to multiple peers under a single `BatchId`, hashing each
+    /// unique source file only once via `file_hash_cache` (SPEC §19.1).
+    pub async fn offer_files_to_peers(
+        &self,
+        peer_ids: &[PeerId],
+        paths: &[PathBuf],
+    ) -> Result<(BatchId, Vec<TransferId>), CoreError> {
+        if peer_ids.is_empty() || paths.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "peer_ids and paths must not be empty".to_owned(),
+            ));
+        }
+        for &peer_id in peer_ids {
+            if self.inner.store.get_contact(peer_id).await?.is_none() {
+                return Err(TrustError::ContactNotFound.into());
+            }
+        }
+        let settings = self.inner.store.load_settings().await?;
+        for path in paths {
+            let meta = tokio::fs::symlink_metadata(path)
+                .await
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => FileError::FileNotFound,
+                    _ => FileError::Io(e),
+                })?;
+            if meta.file_type().is_symlink() {
+                return Err(FileError::UnsafePath.into());
+            }
+            let fp = inspect_regular_file(path).await?;
+            if fp.size > settings.max_file_size_bytes {
+                return Err(FileError::FileTooLarge {
+                    size: fp.size,
+                    max: settings.max_file_size_bytes,
+                }
+                .into());
+            }
+        }
+
+        let batch_id = new_batch_id();
+        let mut transfer_ids = Vec::with_capacity(peer_ids.len() * paths.len());
+        for path in paths {
+            // Ensure file is hashed once into cache before fanning out to all recipients.
+            let _ = self.compute_or_get_file_hash(path).await?;
+            for &peer_id in peer_ids {
+                let tid = self
+                    .offer_file_internal(peer_id, path, Some(batch_id), None)
+                    .await?;
+                transfer_ids.push(tid);
+            }
+        }
+        Ok((batch_id, transfer_ids))
+    }
+
+    /// Scans `folder_path` (skipping symlinks, enforcing depth/file limits), announces a
+    /// `FolderOffer` manifest to each recipient peer, and offers every file with its sanitized
+    /// POSIX `relative_path` under a shared `BatchId` (SPEC §19.1).
+    pub async fn offer_folder(
+        &self,
+        peer_ids: &[PeerId],
+        folder_path: impl AsRef<Path>,
+    ) -> Result<(BatchId, Vec<TransferId>), CoreError> {
+        if peer_ids.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "peer_ids must not be empty".to_owned(),
+            ));
+        }
+        for &peer_id in peer_ids {
+            if self.inner.store.get_contact(peer_id).await?.is_none() {
+                return Err(TrustError::ContactNotFound.into());
+            }
+        }
+
+        let scanned = scan_folder(folder_path.as_ref()).await?;
+        if scanned.files.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "selected folder contains no regular files".to_owned(),
+            ));
+        }
+
+        let settings = self.inner.store.load_settings().await?;
+        for f in &scanned.files {
+            if f.size > settings.max_file_size_bytes {
+                return Err(FileError::FileTooLarge {
+                    size: f.size,
+                    max: settings.max_file_size_bytes,
+                }
+                .into());
+            }
+        }
+
+        let batch_id = new_batch_id();
+        let total_files = u32::try_from(scanned.files.len()).unwrap_or(u32::MAX);
+        let folder_offer = FolderOffer {
+            batch_id,
+            root_name: scanned.root_name.clone(),
+            total_files,
+            total_bytes: scanned.total_bytes,
+            manifest_sha256: scanned.manifest_sha256,
+        };
+        for &peer_id in peer_ids {
+            self.send_control(peer_id, ControlMsg::FolderOffer(folder_offer.clone()))
+                .await?;
+        }
+
+        let mut transfer_ids = Vec::with_capacity(peer_ids.len() * scanned.files.len());
+        for f in &scanned.files {
+            let _ = self.compute_or_get_file_hash(&f.abs_path).await?;
+            for &peer_id in peer_ids {
+                let tid = self
+                    .offer_file_internal(
+                        peer_id,
+                        &f.abs_path,
+                        Some(batch_id),
+                        Some(f.relative_path.clone()),
+                    )
+                    .await?;
+                transfer_ids.push(tid);
+            }
+        }
+
+        Ok((batch_id, transfer_ids))
+    }
+
+    async fn compute_or_get_file_hash(
+        &self,
+        path: &Path,
+    ) -> Result<(crate::files::hashing::FileFingerprint, [u8; 32]), CoreError> {
+        let fp = inspect_regular_file(path).await?;
+        let cached_sha = {
+            let cache = self.inner.file_hash_cache.lock().await;
+            cache.get(path, fp)
+        };
+        let sha256 = match cached_sha {
+            Some(h) => h,
+            None => {
+                let (h, _) = hash_file_streaming(path, |_| {}).await?;
+                let mut cache = self.inner.file_hash_cache.lock().await;
+                cache.insert(path.to_path_buf(), fp, h);
+                h
+            }
+        };
+        Ok((fp, sha256))
+    }
+
+    async fn offer_file_internal(
+        &self,
+        peer_id: PeerId,
+        path: &Path,
+        batch_id: Option<BatchId>,
+        relative_path: Option<String>,
+    ) -> Result<TransferId, CoreError> {
         if self.inner.store.get_contact(peer_id).await?.is_none() {
             return Err(TrustError::ContactNotFound.into());
         }
-        let path_buf = path.as_ref().to_path_buf();
+        let path_buf = path.to_path_buf();
         let fp = inspect_regular_file(&path_buf).await?;
         let settings = self.inner.store.load_settings().await?;
         if fp.size > settings.max_file_size_bytes {
@@ -604,6 +890,8 @@ impl Node {
             error: None,
             created_at_ms: now,
             updated_at_ms: now,
+            batch_id,
+            relative_path: relative_path.clone(),
         };
         self.inner.store.upsert_transfer(record.clone()).await?;
         emit_transfer_state(
@@ -615,19 +903,7 @@ impl Node {
         )
         .await;
 
-        let cached_sha = {
-            let cache = self.inner.file_hash_cache.lock().await;
-            cache.get(&path_buf, fp)
-        };
-        let sha256 = match cached_sha {
-            Some(h) => h,
-            None => {
-                let (h, _) = hash_file_streaming(&path_buf, |_| {}).await?;
-                let mut cache = self.inner.file_hash_cache.lock().await;
-                cache.insert(path_buf.clone(), fp, h);
-                h
-            }
-        };
+        let (_, sha256) = self.compute_or_get_file_hash(&path_buf).await?;
 
         record.sha256 = sha256;
         record.state = TransferState::Offered;
@@ -642,8 +918,15 @@ impl Node {
             sha256,
             mtime_unix: fp.mtime_unix,
         };
-        self.send_control(peer_id, ControlMsg::FileOffer(offer))
-            .await?;
+        let wire_msg = match batch_id {
+            Some(bid) => ControlMsg::BatchFileOffer(BatchFileOffer {
+                offer,
+                batch_id: bid,
+                relative_path,
+            }),
+            None => ControlMsg::FileOffer(offer),
+        };
+        self.send_control(peer_id, wire_msg).await?;
         emit_transfer_state(
             &self.inner,
             transfer_id,
@@ -787,8 +1070,15 @@ impl Node {
                 sha256: rec.sha256,
                 mtime_unix: rec.src_mtime,
             };
-            self.send_control(rec.peer_id, ControlMsg::FileOffer(offer))
-                .await?;
+            let wire_msg = match rec.batch_id {
+                Some(bid) => ControlMsg::BatchFileOffer(BatchFileOffer {
+                    offer,
+                    batch_id: bid,
+                    relative_path: rec.relative_path,
+                }),
+                None => ControlMsg::FileOffer(offer),
+            };
+            self.send_control(rec.peer_id, wire_msg).await?;
         } else {
             let have_blocks = self.inner.store.get_verified_blocks(transfer_id).await?;
             self.send_control(
@@ -852,6 +1142,161 @@ impl Node {
         Ok(self.inner.store.list_transfers().await?)
     }
 
+    // -------------------------------------------------------------------------
+    // Stage 11: Account/Device Identity, E2EE Group Chat & Multi-Device Sync
+    // -------------------------------------------------------------------------
+
+    /// Returns this user's root 32-byte `AccountId`.
+    pub async fn account_id(&self) -> AccountId {
+        self.inner.group_sync.account_id().await
+    }
+
+    /// Returns this device's signed [`DeviceCertificate`].
+    pub async fn device_certificate(&self) -> DeviceCertificate {
+        self.inner.group_sync.local_certificate().await
+    }
+
+    /// Verifies and registers a remote device's signed [`DeviceCertificate`].
+    pub async fn register_device_certificate(
+        &self,
+        cert: DeviceCertificate,
+    ) -> Result<(), CoreError> {
+        self.inner.group_sync.register_remote_cert(cert).await
+    }
+
+    /// Attaches an optional untrusted store-and-forward mailbox for offline E2EE delivery.
+    pub async fn attach_mailbox(&self, mailbox: Arc<dyn UntrustedMailbox>) {
+        self.inner.group_sync.attach_mailbox(mailbox).await;
+    }
+
+    /// Exports a [`DeviceLinkBundle`] to link a secondary device under the same `AccountId`.
+    pub async fn create_device_link_bundle(&self) -> DeviceLinkBundle {
+        self.inner.group_sync.create_device_link_bundle().await
+    }
+
+    /// Links this device to an existing account using `bundle` and returns its newly signed cert.
+    pub async fn link_device_from_bundle(
+        &self,
+        bundle: DeviceLinkBundle,
+    ) -> Result<DeviceCertificate, CoreError> {
+        self.inner.group_sync.link_from_bundle(bundle).await
+    }
+
+    /// Pushes encrypted history + read-state sync events to a newly linked device (direct P2P
+    /// if online, or untrusted mailbox if offline).
+    pub async fn push_history_sync_to_device(
+        &self,
+        target_device_id: DeviceId,
+    ) -> Result<usize, CoreError> {
+        let envelopes = self
+            .inner
+            .group_sync
+            .prepare_history_sync_for_device(target_device_id)
+            .await?;
+        let count = envelopes.len();
+        for env in envelopes {
+            deliver_e2ee_envelope_inner(&self.inner, env).await?;
+        }
+        Ok(count)
+    }
+
+    /// Revokes a linked device and broadcasts the signed revocation to connected peers.
+    pub async fn revoke_device(
+        &self,
+        target_device_id: DeviceId,
+    ) -> Result<DeviceRevocation, CoreError> {
+        let rev = self
+            .inner
+            .group_sync
+            .revoke_device(target_device_id)
+            .await?;
+        let handles: Vec<PeerSessionHandle> = {
+            let guard = self.inner.sessions.lock().await;
+            guard.values().cloned().collect()
+        };
+        for h in handles {
+            let _ = h.send_control(ControlMsg::DeviceRevoke(rev.clone())).await;
+        }
+        Ok(rev)
+    }
+
+    /// Lists all devices linked to this account.
+    pub async fn list_linked_devices(&self) -> Result<Vec<DeviceRecord>, CoreError> {
+        self.inner.group_sync.list_linked_devices().await
+    }
+
+    /// Creates an E2EE group conversation and distributes encrypted invites + Sender Keys
+    /// to all member devices (P2P if online, untrusted mailbox fallback if offline).
+    pub async fn create_group(
+        &self,
+        name: String,
+        members: Vec<DeviceId>,
+    ) -> Result<GroupRecord, CoreError> {
+        let (group, envelopes) = self
+            .inner
+            .group_sync
+            .create_group_and_prepare_envelopes(name, members)
+            .await?;
+        for env in envelopes {
+            deliver_e2ee_envelope_inner(&self.inner, env).await?;
+        }
+        let _ = self
+            .inner
+            .node_event_tx
+            .send(NodeEvent::GroupUpdated(group.clone()))
+            .await;
+        Ok(group)
+    }
+
+    /// Sends an offline-first E2EE group message (Sender Key + Double Ratchet mailbox fallback).
+    pub async fn send_group_message(
+        &self,
+        group_id: GroupId,
+        body: String,
+    ) -> Result<MsgId, CoreError> {
+        let hlc = shared::hlc::Hlc::new(now_unix_ms(), 0);
+        let (rec, _group_env, per_member_envelopes) = self
+            .inner
+            .group_sync
+            .prepare_group_message(group_id, body, hlc)
+            .await?;
+        for env in per_member_envelopes {
+            deliver_e2ee_envelope_inner(&self.inner, env).await?;
+        }
+        let _ = self
+            .inner
+            .node_event_tx
+            .send(NodeEvent::GroupMessageReceived(rec.clone()))
+            .await;
+        Ok(rec.msg_id)
+    }
+
+    /// Lists all persisted group conversations.
+    pub async fn list_groups(&self) -> Result<Vec<GroupRecord>, CoreError> {
+        Ok(self.inner.store.list_groups().await?)
+    }
+
+    /// Lists persisted messages for `group_id` in ascending HLC order.
+    pub async fn list_group_messages(
+        &self,
+        group_id: GroupId,
+        limit: u32,
+    ) -> Result<Vec<GroupMessageRecord>, CoreError> {
+        Ok(self
+            .inner
+            .store
+            .list_group_messages(group_id, limit)
+            .await?)
+    }
+
+    /// Pulls and decrypts all queued opaque E2EE envelopes for this device from the attached
+    /// untrusted mailbox.
+    pub async fn sync_from_mailbox(&self) -> Result<ProcessedE2eeOutcome, CoreError> {
+        let outcome = self.inner.group_sync.sync_from_mailbox().await?;
+        emit_e2ee_outcome(&self.inner, &outcome).await;
+        Ok(outcome)
+    }
+
     /// Gracefully shuts down all peer sessions (sending `Bye`) and closes the QUIC endpoint
     /// (SPEC §13).
     pub async fn shutdown(&self) {
@@ -907,7 +1352,7 @@ async fn build_local_hello_inner(inner: &NodeInner) -> Hello {
     Hello {
         version: PROTOCOL_VERSION,
         display_name: name,
-        capabilities: 0,
+        capabilities: CAP_FOLDER_TRANSFER | CAP_GROUP_CHAT | CAP_MULTI_DEVICE_SYNC | CAP_APP_E2EE,
     }
 }
 
@@ -928,6 +1373,15 @@ async fn run_session_event_loop(inner: Arc<NodeInner>, mut rx: mpsc::Receiver<Se
                             let inner_flush = Arc::clone(&inner);
                             tokio::spawn(async move {
                                 flush_peer_outbox_inner(&inner_flush, peer_id).await;
+                                // Exchange DeviceCertificate so pairwise Double Ratchet E2EE is ready.
+                                let cert = inner_flush.group_sync.local_certificate().await;
+                                let handle = {
+                                    let guard = inner_flush.sessions.lock().await;
+                                    guard.get(&peer_id).cloned()
+                                };
+                                if let Some(h) = handle {
+                                    let _ = h.send_control(ControlMsg::DeviceCert(cert)).await;
+                                }
                             });
                         }
                     }
@@ -999,8 +1453,28 @@ async fn run_session_event_loop(inner: Arc<NodeInner>, mut rx: mpsc::Receiver<Se
                                 let inner_clone = Arc::clone(&inner);
                                 let offer_clone = offer.clone();
                                 tokio::spawn(async move {
-                                    handle_incoming_file_offer(inner_clone, peer_id, offer_clone)
-                                        .await;
+                                    handle_incoming_file_offer(
+                                        inner_clone,
+                                        peer_id,
+                                        offer_clone,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                });
+                            }
+                            ControlMsg::BatchFileOffer(batch_offer) => {
+                                let inner_clone = Arc::clone(&inner);
+                                let bo = batch_offer.clone();
+                                tokio::spawn(async move {
+                                    handle_incoming_file_offer(
+                                        inner_clone,
+                                        peer_id,
+                                        bo.offer,
+                                        Some(bo.batch_id),
+                                        bo.relative_path,
+                                    )
+                                    .await;
                                 });
                             }
                             ControlMsg::FileDecision(decision) => {
@@ -1031,6 +1505,44 @@ async fn run_session_event_loop(inner: Arc<NodeInner>, mut rx: mpsc::Receiver<Se
                                     )
                                     .await;
                                 });
+                            }
+                            ControlMsg::DeviceCert(cert) => {
+                                if cert.device_id == peer_id {
+                                    let _ = inner.group_sync.register_remote_cert(cert.clone()).await;
+                                }
+                            }
+                            ControlMsg::DeviceRevoke(rev) => {
+                                let _ = inner.group_sync.apply_revocation(rev).await;
+                            }
+                            ControlMsg::E2ee(env) => {
+                                match inner.group_sync.handle_e2ee_envelope(env).await {
+                                    Ok(outcome) => emit_e2ee_outcome(&inner, &outcome).await,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            peer = %short_peer_id(&peer_id),
+                                            error = %err,
+                                            "failed to decrypt incoming E2eeEnvelope"
+                                        );
+                                    }
+                                }
+                            }
+                            ControlMsg::GroupMsg(gm) => {
+                                match inner.group_sync.handle_group_envelope(gm).await {
+                                    Ok(Some(rec)) => {
+                                        let _ = inner
+                                            .node_event_tx
+                                            .send(NodeEvent::GroupMessageReceived(rec))
+                                            .await;
+                                    }
+                                    Ok(None) => {}
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            peer = %short_peer_id(&peer_id),
+                                            error = %err,
+                                            "failed to verify/decrypt incoming GroupEnvelope"
+                                        );
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -1131,7 +1643,71 @@ async fn emit_transfer_state(
         .await;
 }
 
-async fn handle_incoming_file_offer(inner: Arc<NodeInner>, peer_id: PeerId, offer: FileOffer) {
+/// Delivers a Double Ratchet [`E2eeEnvelope`] directly over P2P if `recipient_device_id`
+/// has a live session, or falls back to depositing it into the untrusted mailbox when offline.
+async fn deliver_e2ee_envelope_inner(
+    inner: &Arc<NodeInner>,
+    env: E2eeEnvelope,
+) -> Result<(), CoreError> {
+    let recipient = env.recipient_device_id;
+    let handle = {
+        let guard = inner.sessions.lock().await;
+        guard.get(&recipient).cloned()
+    };
+    if let Some(h) = handle
+        && h.send_control(ControlMsg::E2ee(env.clone())).await.is_ok()
+    {
+        return Ok(());
+    }
+    let _ = inner.group_sync.deposit_to_mailbox(&env).await?;
+    Ok(())
+}
+
+async fn broadcast_sync_event_inner(
+    inner: &Arc<NodeInner>,
+    hlc: shared::hlc::Hlc,
+    payload: SyncEventPayload,
+) -> Result<(), CoreError> {
+    let envelopes = inner
+        .group_sync
+        .prepare_sync_envelopes(hlc, payload)
+        .await?;
+    for env in envelopes {
+        deliver_e2ee_envelope_inner(inner, env).await?;
+    }
+    Ok(())
+}
+
+async fn emit_e2ee_outcome(inner: &Arc<NodeInner>, outcome: &ProcessedE2eeOutcome) {
+    for group in &outcome.groups_updated {
+        let _ = inner
+            .node_event_tx
+            .send(NodeEvent::GroupUpdated(group.clone()))
+            .await;
+    }
+    for msg in &outcome.group_messages {
+        let _ = inner
+            .node_event_tx
+            .send(NodeEvent::GroupMessageReceived(msg.clone()))
+            .await;
+    }
+    if outcome.sync_events_applied > 0 {
+        let _ = inner
+            .node_event_tx
+            .send(NodeEvent::DeviceSyncApplied {
+                count: outcome.sync_events_applied,
+            })
+            .await;
+    }
+}
+
+async fn handle_incoming_file_offer(
+    inner: Arc<NodeInner>,
+    peer_id: PeerId,
+    offer: FileOffer,
+    batch_id: Option<BatchId>,
+    relative_path: Option<String>,
+) {
     // Check if this is a resume re-offer for an existing accepted/paused transfer (SPEC §8.6).
     if let Ok(Some(existing)) = inner.store.get_transfer(offer.transfer_id).await
         && !existing.outgoing
@@ -1160,6 +1736,33 @@ async fn handle_incoming_file_offer(inner: Arc<NodeInner>, peer_id: PeerId, offe
         }
         return;
     }
+
+    // Validate optional relative_path for folder transfers before persisting (SPEC §19.1).
+    let clean_relative_path = match relative_path {
+        Some(raw_rel) => match sanitize_relative_path(&raw_rel) {
+            Ok(segments) => Some(segments.join("/")),
+            Err(_) => {
+                tracing::warn!(
+                    peer = %short_peer_id(&peer_id),
+                    "rejecting incoming transfer with unsafe relative path"
+                );
+                let handle = {
+                    let guard = inner.sessions.lock().await;
+                    guard.get(&peer_id).cloned()
+                };
+                if let Some(h) = handle {
+                    let _ = h
+                        .send_control(ControlMsg::FileDecision(FileDecision::Reject {
+                            transfer_id: offer.transfer_id,
+                            reason: RejectReason::User,
+                        }))
+                        .await;
+                }
+                return;
+            }
+        },
+        None => None,
+    };
 
     let settings = inner.store.load_settings().await.unwrap_or_default();
     if offer.size > settings.max_file_size_bytes {
@@ -1195,6 +1798,8 @@ async fn handle_incoming_file_offer(inner: Arc<NodeInner>, peer_id: PeerId, offe
         error: None,
         created_at_ms: now,
         updated_at_ms: now,
+        batch_id,
+        relative_path: clean_relative_path,
     };
 
     // Auto-accept policy (SPEC §8.4, DECISIONS.md §2):
@@ -1368,12 +1973,13 @@ async fn handle_incoming_file_decision(
             let mut last_progress_emit = std::time::Instant::now()
                 .checked_sub(Duration::from_millis(100))
                 .unwrap_or_else(std::time::Instant::now);
-            let res = stream_file_blocks(
+            let res = stream_file_blocks_with_limiter(
                 &spec,
                 &have_blocks,
                 &mut send,
                 &mut recv,
                 &cancel,
+                Some(inner.upload_limiter.as_ref()),
                 |bytes_done| {
                     if bytes_done >= total_bytes
                         || last_progress_emit.elapsed() >= Duration::from_millis(50)
@@ -1580,6 +2186,7 @@ async fn handle_incoming_file_stream(
         block_size: rec.block_size,
         sha256: rec.sha256,
         download_dir: PathBuf::from(dir_str),
+        relative_path: rec.relative_path.clone(),
     };
 
     let progress_tx = inner.node_event_tx.clone();
@@ -1598,12 +2205,13 @@ async fn handle_incoming_file_stream(
         }
     };
 
-    let res = receive_file_blocks_after_header(
+    let res = receive_file_blocks_after_header_with_limiter(
         &spec,
         &inner.store,
         &mut recv,
         &mut send,
         &cancel,
+        Some(inner.download_limiter.as_ref()),
         &mut on_progress,
     )
     .await;

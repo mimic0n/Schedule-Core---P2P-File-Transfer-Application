@@ -15,6 +15,8 @@ pub enum CoreError {
     Trust(#[from] TrustError),
     #[error("file transfer error: {0}")]
     File(#[from] FileError),
+    #[error("cryptographic error: {0}")]
+    Crypto(#[from] crate::crypto::CryptoError),
     #[error("wire protocol error: {0}")]
     Wire(#[from] shared::wire::WireError),
     #[error("invalid input: {0}")]
@@ -205,6 +207,7 @@ impl From<&CoreError> for UiError {
                 UiError::new(ErrorCode::StorageError, err.to_string())
             }
             CoreError::File(_) => UiError::new(ErrorCode::InternalError, err.to_string()),
+            CoreError::Crypto(_) => UiError::new(ErrorCode::PermissionDenied, err.to_string()),
             CoreError::Wire(_) | CoreError::InvalidInput(_) => {
                 UiError::new(ErrorCode::InvalidInput, err.to_string())
             }

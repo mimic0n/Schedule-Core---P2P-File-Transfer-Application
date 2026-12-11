@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use shared::ids::{TransferId, to_hex};
-use shared::limits::MAX_FILENAME_BYTES;
+use shared::limits::{MAX_FILENAME_BYTES, MAX_FOLDER_DEPTH, MAX_RELATIVE_PATH_BYTES};
 
 use crate::error::FileError;
 
@@ -157,6 +157,67 @@ pub fn resolve_safe_destination(
     )))
 }
 
+/// Sanitizes and validates a POSIX-normalized relative path from a folder transfer (SPEC §19.1).
+///
+/// Rejects empty paths, paths exceeding `MAX_RELATIVE_PATH_BYTES`, paths deeper than
+/// `MAX_FOLDER_DEPTH`, drive prefixes, `.` / `..` traversal segments, and sanitizes every
+/// remaining segment via [`sanitize_filename`].
+pub fn sanitize_relative_path(raw: &str) -> Result<Vec<String>, FileError> {
+    if raw.is_empty() || raw.len() > MAX_RELATIVE_PATH_BYTES {
+        return Err(FileError::UnsafePath);
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(FileError::UnsafePath);
+    }
+
+    let mut segments = Vec::new();
+    for raw_seg in raw.split(['/', '\\']) {
+        if raw_seg.is_empty() || raw_seg == "." || raw_seg == ".." {
+            return Err(FileError::UnsafePath);
+        }
+        // Reject Windows drive prefixes like `C:` or UNC-like segments.
+        if raw_seg.contains(':') {
+            return Err(FileError::UnsafePath);
+        }
+        segments.push(sanitize_filename(raw_seg));
+        if segments.len() > MAX_FOLDER_DEPTH {
+            return Err(FileError::UnsafePath);
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(FileError::UnsafePath);
+    }
+    Ok(segments)
+}
+
+/// Resolves a collision-free, canonicalized destination path for a relative path strictly
+/// inside `download_dir` (SPEC §19.1), creating sanitized subdirectories as needed.
+pub fn resolve_safe_relative_destination(
+    download_dir: &Path,
+    raw_relative_path: &str,
+) -> Result<PathBuf, FileError> {
+    std::fs::create_dir_all(download_dir)?;
+    let canon_root = std::fs::canonicalize(download_dir)?;
+
+    let segments = sanitize_relative_path(raw_relative_path)?;
+    let Some((leaf, dirs)) = segments.split_last() else {
+        return Err(FileError::UnsafePath);
+    };
+
+    let mut target_dir = canon_root.clone();
+    for dir_seg in dirs {
+        target_dir.push(dir_seg);
+    }
+    std::fs::create_dir_all(&target_dir)?;
+    let canon_target_dir = std::fs::canonicalize(&target_dir)?;
+    if !canon_target_dir.starts_with(&canon_root) {
+        return Err(FileError::UnsafePath);
+    }
+
+    resolve_safe_destination(&canon_target_dir, leaf)
+}
+
 fn split_stem_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
         Some(idx) if idx > 0 && idx < name.len() - 1 => (&name[..idx], &name[idx..]),
@@ -248,5 +309,26 @@ mod tests {
             p3.file_name().and_then(|s| s.to_str()),
             Some("report (2).pdf")
         );
+    }
+
+    #[test]
+    fn sanitize_relative_path_blocks_traversal_and_resolves_nested_paths() {
+        assert!(sanitize_relative_path("").is_err());
+        assert!(sanitize_relative_path("/etc/passwd").is_err());
+        assert!(sanitize_relative_path("../../evil.txt").is_err());
+        assert!(sanitize_relative_path("a/../b.txt").is_err());
+        assert!(sanitize_relative_path("a/./b.txt").is_err());
+        assert!(sanitize_relative_path(r"C:\Windows\a.txt").is_err());
+
+        let clean = sanitize_relative_path("project/CON/report.pdf").expect("clean");
+        assert_eq!(clean, vec!["project", "_CON", "report.pdf"]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = resolve_safe_relative_destination(dir.path(), "docs/sub/notes.txt")
+            .expect("resolve nested");
+        let canon_root = std::fs::canonicalize(dir.path()).expect("canon");
+        assert!(dest.starts_with(&canon_root));
+        assert_eq!(dest.file_name().and_then(|s| s.to_str()), Some("notes.txt"));
+        assert!(dest.parent().expect("parent").ends_with("sub"));
     }
 }

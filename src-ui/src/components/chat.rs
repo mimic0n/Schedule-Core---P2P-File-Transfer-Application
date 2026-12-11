@@ -22,10 +22,30 @@ pub fn ChatPane() -> impl IntoView {
         state.contacts.get().into_iter().find(|c| c.peer_id == pid)
     });
 
+    let selected_group_info = Memo::new(move |_| {
+        let gid = state.selected_group.get()?;
+        state.groups.get().into_iter().find(|g| g.group_id == gid)
+    });
+
     let send_current_draft = move || {
         let body = draft.get_untracked();
         let trimmed = body.trim();
         if trimmed.is_empty() {
+            return;
+        }
+        if let Some(group_id) = state.selected_group.get_untracked() {
+            let to_send = trimmed.to_owned();
+            draft.set(String::new());
+            spawn_local(async move {
+                match ipc::send_group_message(group_id.clone(), to_send).await {
+                    Ok(_) => {
+                        if let Ok(msgs) = ipc::list_group_messages(group_id, 100).await {
+                            state.group_messages.set(msgs);
+                        }
+                    }
+                    Err(err) => state.show_error(err),
+                }
+            });
             return;
         }
         let Some(peer_id) = state.selected_peer.get_untracked() else {
@@ -68,37 +88,132 @@ pub fn ChatPane() -> impl IntoView {
         });
     };
 
+    let on_attach_folder = move |_| {
+        let Some(peer_id) = state.selected_peer.get_untracked() else {
+            return;
+        };
+        spawn_local(async move {
+            match ipc::pick_directory_path().await {
+                Ok(Some(dir)) => match ipc::offer_folder(vec![peer_id], dir).await {
+                    Ok(_) => state.refresh_transfers().await,
+                    Err(err) => state.show_error(err),
+                },
+                Ok(None) => {}
+                Err(err) => state.show_error(err),
+            }
+        });
+    };
+
     view! {
         <main class="main-pane">
             <Show
                 when=move || selected_contact.get().is_some()
                 fallback=move || {
                     view! {
-                        <div class="welcome-pane">
-                            <div class="welcome-card">
-                                <h1>{move || state.locale().strings().welcome_title}</h1>
-                                <p>{move || state.locale().strings().welcome_body}</p>
-                                <p>{move || state.locale().strings().welcome_step_1}</p>
-                                <p>{move || state.locale().strings().welcome_step_2}</p>
-                                <p>{move || state.locale().strings().welcome_step_3}</p>
-                                <div class="welcome-actions">
-                                    <button
-                                        class="btn primary"
-                                        type="button"
-                                        on:click=move |_| state.active_modal.set(ActiveModal::MyTicket)
-                                    >
-                                        {move || state.locale().strings().btn_my_ticket}
-                                    </button>
-                                    <button
-                                        class="btn"
-                                        type="button"
-                                        on:click=move |_| state.active_modal.set(ActiveModal::AddContact)
-                                    >
-                                        {move || state.locale().strings().btn_add_contact}
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
+                        <Show
+                            when=move || selected_group_info.get().is_some()
+                            fallback=move || {
+                                view! {
+                                    <div class="welcome-pane">
+                                        <div class="welcome-card">
+                                            <h1>{move || state.locale().strings().welcome_title}</h1>
+                                            <p>{move || state.locale().strings().welcome_body}</p>
+                                            <p>{move || state.locale().strings().welcome_step_1}</p>
+                                            <p>{move || state.locale().strings().welcome_step_2}</p>
+                                            <p>{move || state.locale().strings().welcome_step_3}</p>
+                                            <div class="welcome-actions">
+                                                <button
+                                                    class="btn primary"
+                                                    type="button"
+                                                    on:click=move |_| state.active_modal.set(ActiveModal::MyTicket)
+                                                >
+                                                    {move || state.locale().strings().btn_my_ticket}
+                                                </button>
+                                                <button
+                                                    class="btn"
+                                                    type="button"
+                                                    on:click=move |_| state.active_modal.set(ActiveModal::AddContact)
+                                                >
+                                                    {move || state.locale().strings().btn_add_contact}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                }
+                            }
+                        >
+                            {move || {
+                                let group = selected_group_info.get()?;
+                                let member_count = group.members.len();
+                                Some(view! {
+                                    <header class="chat-header">
+                                        <div class="chat-header-title">
+                                            <strong>{group.name}</strong>
+                                            <span class="badge">
+                                                {member_count} " " {move || state.locale().strings().group_members_suffix}
+                                            </span>
+                                            <span class="badge verified">"E2EE"</span>
+                                        </div>
+                                    </header>
+                                })
+                            }}
+
+                            <section class="message-stream" aria-label="Group Messages">
+                                <Show
+                                    when=move || !state.group_messages.get().is_empty()
+                                    fallback=move || {
+                                        view! {
+                                            <p class="hint-text" style="text-align: center; margin-top: 24px;">
+                                                {move || state.locale().strings().no_messages_yet}
+                                            </p>
+                                        }
+                                    }
+                                >
+                                    <For
+                                        each=move || state.group_messages.get()
+                                        key=|m| m.msg_id.clone()
+                                        children=move |msg| {
+                                            let bubble_class = if msg.from_me {
+                                                "message-bubble me"
+                                            } else {
+                                                "message-bubble"
+                                            };
+                                            let sender_short = crate::format::short_hex_id(&msg.sender_device_id).to_owned();
+                                            let from_me = msg.from_me;
+                                            view! {
+                                                <article class=bubble_class>
+                                                    {(!from_me).then(|| view! {
+                                                        <div class="hint-text" style="font-size: 11px; margin-bottom: 2px;">
+                                                            <code>{sender_short}</code>
+                                                        </div>
+                                                    })}
+                                                    <div>{msg.body}</div>
+                                                </article>
+                                            }
+                                        }
+                                    />
+                                </Show>
+                            </section>
+
+                            <form
+                                class="composer"
+                                on:submit=move |ev| {
+                                    ev.prevent_default();
+                                    send_current_draft();
+                                }
+                            >
+                                <textarea
+                                    aria-label="Group message input"
+                                    placeholder=move || state.locale().strings().message_placeholder
+                                    prop:value=move || draft.get()
+                                    on:input=move |ev| draft.set(event_target_value(&ev))
+                                    on:keydown=on_keydown
+                                ></textarea>
+                                <button class="btn primary" type="submit">
+                                    {move || state.locale().strings().btn_send}
+                                </button>
+                            </form>
+                        </Show>
                     }
                 }
             >
@@ -276,6 +391,22 @@ pub fn ChatPane() -> impl IntoView {
                         on:click=on_attach_file
                     >
                         {move || state.locale().strings().btn_attach_file}
+                    </button>
+                    <button
+                        class="btn"
+                        type="button"
+                        aria-label=move || state.locale().strings().btn_attach_folder
+                        on:click=on_attach_folder
+                    >
+                        {move || state.locale().strings().btn_attach_folder}
+                    </button>
+                    <button
+                        class="btn"
+                        type="button"
+                        aria-label=move || state.locale().strings().btn_send_multi
+                        on:click=move |_| state.active_modal.set(ActiveModal::MultiSend)
+                    >
+                        {move || state.locale().strings().btn_send_multi}
                     </button>
                     <textarea
                         aria-label="Message input"

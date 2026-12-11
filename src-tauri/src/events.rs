@@ -4,11 +4,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use p2p_core::NodeEvent;
-use p2p_core::store::{ContactRecord, MessageRecord, TransferRecord};
-use shared::ids::{TransferId, to_hex};
+use p2p_core::store::{
+    ContactRecord, DeviceRecord, GroupMessageRecord, GroupRecord, MessageRecord, TransferRecord,
+};
+use shared::ids::{DeviceId, TransferId, to_hex};
 use shared::ui_types::{
-    ContactInfo, MessageInfo, MessageStatusChangedEvent, PeerStatus, PeerStatusChangedEvent,
-    TransferInfo, TransferProgress, TransferState, TransferStateChangedEvent, UiError, event_names,
+    ContactInfo, DeviceInfo, GroupInfo, GroupMessageInfo, MessageInfo, MessageStatusChangedEvent,
+    PeerStatus, PeerStatusChangedEvent, TransferInfo, TransferProgress, TransferState,
+    TransferStateChangedEvent, UiError, event_names,
 };
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::sync::mpsc;
@@ -185,6 +188,8 @@ pub fn transfer_record_to_info(rec: TransferRecord, live_bytes_done: Option<u64>
         error: rec.error,
         created_at_ms: rec.created_at_ms,
         updated_at_ms: rec.updated_at_ms,
+        batch_id: rec.batch_id.map(|b| to_hex(&b)),
+        relative_path: rec.relative_path,
     }
 }
 
@@ -198,6 +203,43 @@ pub fn is_terminal_transfer_state(state: TransferState) -> bool {
             | TransferState::Cancelled
             | TransferState::Rejected
     )
+}
+
+/// Converts a `p2p-core` [`GroupRecord`] into the IPC [`GroupInfo`] view model.
+#[must_use]
+pub fn group_record_to_info(rec: GroupRecord) -> GroupInfo {
+    GroupInfo {
+        group_id: to_hex(&rec.group_id),
+        name: rec.name,
+        members: rec.members.iter().map(|m| to_hex(m)).collect(),
+        created_at_ms: rec.created_at_ms,
+    }
+}
+
+/// Converts a `p2p-core` [`GroupMessageRecord`] into the IPC [`GroupMessageInfo`] view model.
+#[must_use]
+pub fn group_message_record_to_info(rec: GroupMessageRecord) -> GroupMessageInfo {
+    GroupMessageInfo {
+        group_id: to_hex(&rec.group_id),
+        msg_id: to_hex(&rec.msg_id),
+        sender_device_id: to_hex(&rec.sender_device_id),
+        from_me: rec.from_me,
+        hlc: rec.hlc,
+        body: rec.body,
+        created_at_ms: rec.created_at_ms,
+    }
+}
+
+/// Converts a `p2p-core` [`DeviceRecord`] into the IPC [`DeviceInfo`] view model.
+#[must_use]
+pub fn device_record_to_info(rec: DeviceRecord, local_device_id: DeviceId) -> DeviceInfo {
+    DeviceInfo {
+        device_id: to_hex(&rec.device_id),
+        account_id: to_hex(&rec.account_id),
+        is_local: rec.device_id == local_device_id,
+        revoked: rec.revoked,
+        issued_at_ms: rec.issued_at_ms,
+    }
 }
 
 /// Emits a structured `app_error` event to the frontend (SPEC §11.2).
@@ -293,6 +335,23 @@ pub fn spawn_node_event_bridge<R: Runtime>(
                         && let Err(err) = app.emit(event_names::TRANSFER_PROGRESS, progress)
                     {
                         tracing::warn!(error = %err, "failed to emit transfer_progress");
+                    }
+                }
+                NodeEvent::GroupMessageReceived(rec) => {
+                    let payload = group_message_record_to_info(rec);
+                    if let Err(err) = app.emit(event_names::GROUP_MESSAGE_RECEIVED, payload) {
+                        tracing::warn!(error = %err, "failed to emit group_message_received");
+                    }
+                }
+                NodeEvent::GroupUpdated(rec) => {
+                    let payload = group_record_to_info(rec);
+                    if let Err(err) = app.emit(event_names::GROUP_UPDATED, payload) {
+                        tracing::warn!(error = %err, "failed to emit group_updated");
+                    }
+                }
+                NodeEvent::DeviceSyncApplied { count } => {
+                    if let Err(err) = app.emit(event_names::DEVICE_SYNC_APPLIED, count) {
+                        tracing::warn!(error = %err, "failed to emit device_sync_applied");
                     }
                 }
                 NodeEvent::PeerPaired { .. }

@@ -7,6 +7,7 @@ pub mod events;
 pub mod logging;
 pub mod state;
 pub mod tray;
+pub mod updater;
 
 use tauri::{Manager, WindowEvent};
 
@@ -16,6 +17,8 @@ use crate::state::{AppState, init_node_for_app_dir, resolve_profile_paths};
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let base_data_dir = app
                 .path()
@@ -75,6 +78,9 @@ pub fn run() {
             commands::mark_read,
             commands::retry_message,
             commands::offer_file,
+            commands::send_files_to_peers,
+            commands::offer_folder,
+            commands::offer_path,
             commands::respond_offer,
             commands::pause_transfer,
             commands::resume_transfer,
@@ -84,6 +90,15 @@ pub fn run() {
             commands::update_settings,
             commands::open_transfer_folder,
             commands::export_diagnostic_logs,
+            commands::check_update,
+            commands::install_update,
+            commands::create_group,
+            commands::list_groups,
+            commands::send_group_message,
+            commands::list_group_messages,
+            commands::list_linked_devices,
+            commands::revoke_device,
+            commands::sync_from_mailbox,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

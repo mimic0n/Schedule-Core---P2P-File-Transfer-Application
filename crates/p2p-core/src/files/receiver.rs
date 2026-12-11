@@ -14,8 +14,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{FileError, NetError};
+use crate::files::bandwidth::BandwidthLimiter;
 use crate::files::hashing::hash_file_streaming;
-use crate::files::sanitize::{part_file_path, resolve_safe_destination};
+use crate::files::sanitize::{
+    part_file_path, resolve_safe_destination, resolve_safe_relative_destination,
+};
 use crate::files::state::{block_offset, expected_block_len};
 use crate::net::codec::{read_file_frame, write_file_frame};
 use crate::store::Store;
@@ -33,6 +36,8 @@ pub struct ReceiverTransferSpec {
     pub block_size: u32,
     pub sha256: [u8; 32],
     pub download_dir: PathBuf,
+    /// Optional POSIX relative path for folder transfers (SPEC §19.1).
+    pub relative_path: Option<String>,
 }
 
 /// Summary returned when an incoming file passes full-file verification and atomic rename.
@@ -92,6 +97,34 @@ pub async fn receive_file_blocks_after_header<R, W, F>(
     recv_stream: &mut R,
     send_stream: &mut W,
     cancel: &CancellationToken,
+    on_progress: &mut F,
+) -> Result<ReceiveOutcome, FileError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnMut(u64),
+{
+    receive_file_blocks_after_header_with_limiter(
+        spec,
+        store,
+        recv_stream,
+        send_stream,
+        cancel,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+/// Same as [`receive_file_blocks_after_header`], with an optional shared [`BandwidthLimiter`]
+/// (SPEC §19.1).
+pub async fn receive_file_blocks_after_header_with_limiter<R, W, F>(
+    spec: &ReceiverTransferSpec,
+    store: &Store,
+    recv_stream: &mut R,
+    send_stream: &mut W,
+    cancel: &CancellationToken,
+    limiter: Option<&BandwidthLimiter>,
     on_progress: &mut F,
 ) -> Result<ReceiveOutcome, FileError>
 where
@@ -220,6 +253,14 @@ where
                     return Err(FileError::Net(NetError::UnexpectedEof));
                 }
                 Ok(n) => {
+                    if let Some(lim) = limiter {
+                        if let Err(err) = lim.acquire(n, cancel).await {
+                            flush_verified_batch(store, spec.transfer_id, &mut pending_verified)
+                                .await?;
+                            let _ = part_file.flush().await;
+                            return Err(err);
+                        }
+                    }
                     hasher.update(&chunk_buf[..n]);
                     part_file.write_all(&chunk_buf[..n]).await?;
                     remaining -= n;
@@ -288,8 +329,11 @@ where
         return Err(FileError::FileHashMismatch);
     }
 
-    // Atomic rename `.part` -> sanitized final destination (SPEC §8.4, §9.5).
-    let final_path = resolve_safe_destination(&spec.download_dir, &spec.file_name)?;
+    // Atomic rename `.part` -> sanitized final destination (SPEC §8.4, §9.5, §19.1).
+    let final_path = match spec.relative_path.as_deref() {
+        Some(rel) => resolve_safe_relative_destination(&spec.download_dir, rel)?,
+        None => resolve_safe_destination(&spec.download_dir, &spec.file_name)?,
+    };
     tokio::fs::rename(&part_path, &final_path).await?;
     store.clear_verified_blocks(spec.transfer_id).await?;
 

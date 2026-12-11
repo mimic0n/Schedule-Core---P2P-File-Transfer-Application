@@ -323,6 +323,22 @@ fn tauri_config_and_capabilities_enforce_strict_security_policy() {
     assert!(!csp.contains('*'));
     assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
 
+    assert_eq!(
+        conf["bundle"]["createUpdaterArtifacts"],
+        serde_json::Value::Bool(true)
+    );
+    let endpoints = conf["plugins"]["updater"]["endpoints"]
+        .as_array()
+        .expect("updater endpoints array");
+    assert!(!endpoints.is_empty());
+    for ep in endpoints {
+        let url = ep.as_str().expect("endpoint string");
+        assert!(
+            url.starts_with("https://"),
+            "updater endpoint must use HTTPS (SPEC §19.2): {url}"
+        );
+    }
+
     let cap_raw = include_str!("../capabilities/default.json");
     let cap: serde_json::Value =
         serde_json::from_str(cap_raw).expect("parse capabilities/default.json");
@@ -330,6 +346,8 @@ fn tauri_config_and_capabilities_enforce_strict_security_policy() {
     let perm_strs: Vec<&str> = perms.iter().filter_map(|v| v.as_str()).collect();
     assert!(perm_strs.contains(&"core:default"));
     assert!(perm_strs.contains(&"dialog:allow-open"));
+    assert!(perm_strs.contains(&"updater:default"));
+    assert!(perm_strs.contains(&"process:allow-restart"));
     assert!(
         !perm_strs.iter().any(|p| p.starts_with("fs:")),
         "webview must not be granted arbitrary filesystem permissions (SPEC §9.6)"

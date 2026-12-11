@@ -4,10 +4,14 @@
 use serde::{Deserialize, Serialize};
 
 use crate::hlc::Hlc;
-use crate::ids::{MsgId, TicketId, TransferId};
+use crate::ids::{
+    AccountId, BatchId, DeviceId, EnvelopeId, EventId, GroupId, MsgId, PeerId, TicketId, TransferId,
+};
 use crate::limits::{
     FILE_BLOCK_SIZE, MAX_CHAT_BODY_BYTES, MAX_CONTROL_FRAME, MAX_DISPLAY_NAME_BYTES,
-    MAX_FILE_HEADER_FRAME, MAX_FILENAME_BYTES, MAX_HAVE_BLOCKS_RANGES, PROTOCOL_VERSION,
+    MAX_ENVELOPE_BYTES, MAX_FILE_HEADER_FRAME, MAX_FILENAME_BYTES, MAX_FOLDER_FILES,
+    MAX_GROUP_MEMBERS, MAX_GROUP_NAME_BYTES, MAX_HAVE_BLOCKS_RANGES, MAX_RELATIVE_PATH_BYTES,
+    PROTOCOL_VERSION,
 };
 
 /// Wire codec and validation errors.
@@ -29,6 +33,18 @@ pub enum WireError {
     ChatBodyTooLong(usize),
     #[error("file name is empty or exceeds {MAX_FILENAME_BYTES} bytes (got {0})")]
     InvalidFileNameLength(usize),
+    #[error("relative path is empty or exceeds {MAX_RELATIVE_PATH_BYTES} bytes (got {0})")]
+    InvalidRelativePathLength(usize),
+    #[error("folder transfer file count {0} exceeds maximum allowed {MAX_FOLDER_FILES}")]
+    TooManyFolderFiles(u32),
+    #[error("group name is empty or exceeds {MAX_GROUP_NAME_BYTES} bytes (got {0})")]
+    InvalidGroupNameLength(usize),
+    #[error("group member count {0} exceeds maximum allowed {MAX_GROUP_MEMBERS}")]
+    TooManyGroupMembers(usize),
+    #[error("encrypted envelope payload {0} exceeds maximum allowed {MAX_ENVELOPE_BYTES}")]
+    EnvelopeTooLarge(usize),
+    #[error("invalid cryptographic signature length: expected 64, got {0}")]
+    InvalidSignatureLength(usize),
     #[error("invalid block size: {0} (expected {FILE_BLOCK_SIZE})")]
     InvalidBlockSize(u32),
     #[error("too many block ranges: {0} (max {MAX_HAVE_BLOCKS_RANGES})")]
@@ -99,6 +115,13 @@ pub enum ControlMsg {
     Bye {
         reason: ByeReason,
     },
+    FolderOffer(FolderOffer),
+    BatchFileOffer(BatchFileOffer),
+    DeviceCert(DeviceCertificate),
+    DeviceRevoke(DeviceRevocation),
+    E2ee(E2eeEnvelope),
+    GroupInvite(GroupInvite),
+    GroupMsg(GroupEnvelope),
 }
 
 /// Handshake message exchanged immediately on opening the Control stream.
@@ -142,6 +165,143 @@ pub struct FileOffer {
     pub block_size: u32,
     pub sha256: [u8; 32],
     pub mtime_unix: Option<u64>,
+}
+
+/// Summary offer announcing an incoming folder transfer batch (SPEC §19.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderOffer {
+    pub batch_id: BatchId,
+    pub root_name: String,
+    pub total_files: u32,
+    pub total_bytes: u64,
+    pub manifest_sha256: [u8; 32],
+}
+
+/// File transfer offer belonging to a multi-recipient or folder batch (SPEC §19.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchFileOffer {
+    pub offer: FileOffer,
+    pub batch_id: BatchId,
+    /// POSIX-normalized relative path inside the folder (e.g. `docs/sub/report.pdf`), if part of a folder transfer.
+    pub relative_path: Option<String>,
+}
+
+/// Signed binding between a root user `AccountId` and a specific `DeviceId` + X25519 key (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCertificate {
+    pub account_id: AccountId,
+    pub device_id: DeviceId,
+    pub device_x25519_pub: [u8; 32],
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    /// 64-byte Ed25519 signature by `account_id`.
+    pub signature: Vec<u8>,
+}
+
+/// Signed revocation record invalidating a compromised or lost device (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRevocation {
+    pub account_id: AccountId,
+    pub revoked_device_id: DeviceId,
+    pub revoked_at_ms: u64,
+    /// 64-byte Ed25519 signature by `account_id`.
+    pub signature: Vec<u8>,
+}
+
+/// Application-layer Double Ratchet encrypted envelope (opaque to any relay/mailbox, SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct E2eeEnvelope {
+    pub envelope_id: EnvelopeId,
+    pub sender_device_id: DeviceId,
+    pub recipient_device_id: DeviceId,
+    pub dh_pub: [u8; 32],
+    pub prev_chain_len: u32,
+    pub msg_num: u32,
+    pub nonce: [u8; 24],
+    pub ciphertext: Vec<u8>,
+}
+
+/// Group conversation invitation announcing membership (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupInvite {
+    pub group_id: GroupId,
+    pub name: String,
+    pub creator_device_id: DeviceId,
+    pub member_device_ids: Vec<DeviceId>,
+    pub created_at_ms: u64,
+}
+
+/// Sender-Key E2EE encrypted group message (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupEnvelope {
+    pub group_id: GroupId,
+    pub msg_id: MsgId,
+    pub sender_device_id: DeviceId,
+    pub key_id: u32,
+    pub chain_index: u32,
+    pub hlc: Hlc,
+    pub nonce: [u8; 24],
+    pub ciphertext: Vec<u8>,
+    /// 64-byte Ed25519 signature by `sender_device_id` authenticating the envelope.
+    pub signature: Vec<u8>,
+}
+
+/// Inner plaintext payloads carried strictly inside a Double Ratchet [`E2eeEnvelope`] (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InnerE2eeMsg {
+    /// Distributes a sender's symmetric group chain key to a member device.
+    SenderKeyDist {
+        group_id: GroupId,
+        sender_device_id: DeviceId,
+        key_id: u32,
+        chain_key: [u8; 32],
+        chain_index: u32,
+    },
+    /// Idempotent multi-device synchronization event (Self-Group).
+    SyncEvent(SyncEvent),
+    /// Application-layer E2EE direct chat message (for untrusted mailbox delivery).
+    DirectChat(ChatMsg),
+    /// Encrypted group invite (hidden from untrusted mailbox).
+    GroupInvite(GroupInvite),
+    /// Encrypted group message wrapped for untrusted mailbox storage.
+    GroupMsg(GroupEnvelope),
+}
+
+/// Idempotent multi-device synchronization event (SPEC §19.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncEvent {
+    pub event_id: EventId,
+    pub origin_device_id: DeviceId,
+    pub hlc: Hlc,
+    pub payload: SyncEventPayload,
+}
+
+/// State mutation replicated across linked devices of the same account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncEventPayload {
+    DirectMessage {
+        peer_id: PeerId,
+        msg_id: MsgId,
+        from_me: bool,
+        seq: u64,
+        hlc: Hlc,
+        body: String,
+        reply_to: Option<MsgId>,
+        created_at_ms: u64,
+    },
+    ReadReceipt {
+        peer_id: PeerId,
+        up_to_msg_id: MsgId,
+    },
+    ContactUpsert {
+        peer_id: PeerId,
+        display_name: String,
+        verified: bool,
+        auto_accept_files: bool,
+    },
+    ContactRemoved {
+        peer_id: PeerId,
+    },
 }
 
 /// Receiver's decision in response to a `FileOffer` or resume request.
@@ -247,11 +407,22 @@ impl ControlMsg {
             | Self::FileCancel { .. }
             | Self::Bye { .. } => {}
             Self::FileOffer(o) => {
-                if o.file_name.is_empty() || o.file_name.len() > MAX_FILENAME_BYTES {
-                    return Err(WireError::InvalidFileNameLength(o.file_name.len()));
+                validate_file_offer(o)?;
+            }
+            Self::FolderOffer(f) => {
+                if f.root_name.is_empty() || f.root_name.len() > MAX_FILENAME_BYTES {
+                    return Err(WireError::InvalidFileNameLength(f.root_name.len()));
                 }
-                if o.block_size != FILE_BLOCK_SIZE {
-                    return Err(WireError::InvalidBlockSize(o.block_size));
+                if (f.total_files as usize) > MAX_FOLDER_FILES {
+                    return Err(WireError::TooManyFolderFiles(f.total_files));
+                }
+            }
+            Self::BatchFileOffer(b) => {
+                validate_file_offer(&b.offer)?;
+                if let Some(rel) = &b.relative_path
+                    && (rel.is_empty() || rel.len() > MAX_RELATIVE_PATH_BYTES)
+                {
+                    return Err(WireError::InvalidRelativePathLength(rel.len()));
                 }
             }
             Self::FileDecision(FileDecision::Accept { have_blocks, .. }) => {
@@ -265,9 +436,50 @@ impl ControlMsg {
                 }
             }
             Self::FileDecision(FileDecision::Reject { .. }) => {}
+            Self::DeviceCert(cert) => {
+                if cert.signature.len() != 64 {
+                    return Err(WireError::InvalidSignatureLength(cert.signature.len()));
+                }
+            }
+            Self::DeviceRevoke(rev) => {
+                if rev.signature.len() != 64 {
+                    return Err(WireError::InvalidSignatureLength(rev.signature.len()));
+                }
+            }
+            Self::E2ee(env) => {
+                if env.ciphertext.is_empty() || env.ciphertext.len() > MAX_ENVELOPE_BYTES {
+                    return Err(WireError::EnvelopeTooLarge(env.ciphertext.len()));
+                }
+            }
+            Self::GroupInvite(inv) => {
+                if inv.name.is_empty() || inv.name.len() > MAX_GROUP_NAME_BYTES {
+                    return Err(WireError::InvalidGroupNameLength(inv.name.len()));
+                }
+                if inv.member_device_ids.len() > MAX_GROUP_MEMBERS {
+                    return Err(WireError::TooManyGroupMembers(inv.member_device_ids.len()));
+                }
+            }
+            Self::GroupMsg(gm) => {
+                if gm.ciphertext.is_empty() || gm.ciphertext.len() > MAX_ENVELOPE_BYTES {
+                    return Err(WireError::EnvelopeTooLarge(gm.ciphertext.len()));
+                }
+                if gm.signature.len() != 64 {
+                    return Err(WireError::InvalidSignatureLength(gm.signature.len()));
+                }
+            }
         }
         Ok(())
     }
+}
+
+fn validate_file_offer(o: &FileOffer) -> Result<(), WireError> {
+    if o.file_name.is_empty() || o.file_name.len() > MAX_FILENAME_BYTES {
+        return Err(WireError::InvalidFileNameLength(o.file_name.len()));
+    }
+    if o.block_size != FILE_BLOCK_SIZE {
+        return Err(WireError::InvalidBlockSize(o.block_size));
+    }
+    Ok(())
 }
 
 impl BlockHeader {
