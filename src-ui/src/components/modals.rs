@@ -1,15 +1,27 @@
 //! Application modals: Pairing Request, Incoming File Offer, Add Contact,
-//! My Ticket + QR, Safety Number + QR, and Settings (SPEC §12.1).
+//! My Ticket + QR, Safety Number + QR, Settings, Multi-Send, Create Group,
+//! Linked Devices, and Quick Search.
 
 #![cfg(target_arch = "wasm32")]
 
+use leptos::ev::MouseEvent;
 use leptos::prelude::*;
-use shared::ui_types::{Language, ShortInviteInfo, Theme, TicketInfo, TicketOptions};
+use shared::ui_types::{Language, PeerStatus, ShortInviteInfo, Theme, TicketInfo, TicketOptions};
 use wasm_bindgen_futures::spawn_local;
 
-use crate::format::format_bytes;
+use crate::components::icons::{icon_hash, icon_x};
+use crate::format::{format_bytes, short_hex_id};
 use crate::ipc;
 use crate::state::{ActiveModal, AppUiState};
+
+fn signal_dot_class(status: PeerStatus) -> &'static str {
+    match status {
+        PeerStatus::Lan => "signal-dot lan",
+        PeerStatus::Direct => "signal-dot direct",
+        PeerStatus::Relay => "signal-dot relay",
+        PeerStatus::Offline => "signal-dot offline",
+    }
+}
 
 #[component]
 pub fn Modals() -> impl IntoView {
@@ -46,12 +58,22 @@ fn PairingRequestModal() -> impl IntoView {
             Some(view! {
                 <div class="modal-backdrop" role="dialog" aria-modal="true">
                     <div class="modal-card">
-                        <h2>{move || state.locale().strings().modal_pairing_request_title}</h2>
-                        <p>{move || state.locale().strings().modal_pairing_request_body}</p>
-                        <p>
-                            <strong>{req.display_name}</strong>
-                            " (" <code>{req.short_id}</code> ")"
-                        </p>
+                        <div class="modal-header">
+                            <h2>{move || state.locale().strings().modal_pairing_request_title}</h2>
+                        </div>
+                        <div class="modal-body">
+                            <p class="hint-text">{move || state.locale().strings().modal_pairing_request_body}</p>
+                            <div class="kv-list">
+                                <div class="kv-row">
+                                    <span class="kv-key">{move || state.locale().strings().settings_display_name}</span>
+                                    <span class="kv-val">{req.display_name}</span>
+                                </div>
+                                <div class="kv-row">
+                                    <span class="kv-key">"Peer ID"</span>
+                                    <code class="kv-val">{req.short_id}</code>
+                                </div>
+                            </div>
+                        </div>
                         <div class="modal-actions">
                             <button
                                 class="btn danger"
@@ -113,39 +135,54 @@ fn IncomingOfferModal() -> impl IntoView {
             Some(view! {
                 <div class="modal-backdrop" role="dialog" aria-modal="true">
                     <div class="modal-card">
-                        <h2>{move || state.locale().strings().modal_file_offer_title}</h2>
-                        <p><strong>{offer.file_name}</strong></p>
-                        <p>{move || state.locale().strings().modal_file_offer_from} " " {peer_label}</p>
-                        <p>{move || state.locale().strings().modal_file_offer_size} " " {format_bytes(offer.size)}</p>
-                        <div class="field">
-                            <label>{move || state.locale().strings().settings_download_dir}</label>
-                            <div style="display: flex; gap: 8px;">
-                                <input
-                                    class="input"
-                                    type="text"
-                                    prop:value=move || {
-                                        let custom = save_dir.get();
-                                        if custom.is_empty() {
-                                            state.settings.get().download_dir
-                                        } else {
-                                            custom
-                                        }
-                                    }
-                                    on:input=move |ev| save_dir.set(event_target_value(&ev))
-                                />
-                                <button
-                                    class="btn"
-                                    type="button"
-                                    on:click=move |_| {
-                                        spawn_local(async move {
-                                            if let Ok(Some(dir)) = ipc::pick_directory_path().await {
-                                                save_dir.set(dir);
+                        <div class="modal-header">
+                            <h2>{move || state.locale().strings().modal_file_offer_title}</h2>
+                        </div>
+                        <div class="modal-body">
+                            <div class="kv-list">
+                                <div class="kv-row">
+                                    <span class="kv-key">{move || state.locale().strings().modal_file_offer_from}</span>
+                                    <span class="kv-val">{peer_label}</span>
+                                </div>
+                                <div class="kv-row">
+                                    <span class="kv-key">"File"</span>
+                                    <span class="kv-val">{offer.file_name}</span>
+                                </div>
+                                <div class="kv-row">
+                                    <span class="kv-key">{move || state.locale().strings().modal_file_offer_size}</span>
+                                    <span class="kv-val mono">{format_bytes(offer.size)}</span>
+                                </div>
+                            </div>
+                            <div class="field">
+                                <label>{move || state.locale().strings().settings_download_dir}</label>
+                                <div class="input-row">
+                                    <input
+                                        class="input"
+                                        type="text"
+                                        prop:value=move || {
+                                            let custom = save_dir.get();
+                                            if custom.is_empty() {
+                                                state.settings.get().download_dir
+                                            } else {
+                                                custom
                                             }
-                                        });
-                                    }
-                                >
-                                    {move || state.locale().strings().btn_choose_folder}
-                                </button>
+                                        }
+                                        on:input=move |ev| save_dir.set(event_target_value(&ev))
+                                    />
+                                    <button
+                                        class="btn"
+                                        type="button"
+                                        on:click=move |_| {
+                                            spawn_local(async move {
+                                                if let Ok(Some(dir)) = ipc::pick_directory_path().await {
+                                                    save_dir.set(dir);
+                                                }
+                                            });
+                                        }
+                                    >
+                                        {move || state.locale().strings().btn_choose_folder}
+                                    </button>
+                                </div>
                             </div>
                         </div>
                         <div class="modal-actions">
@@ -227,22 +264,43 @@ fn AddContactModal() -> impl IntoView {
     };
 
     view! {
-        <div class="modal-backdrop" role="dialog" aria-modal="true">
-            <form class="modal-card" on:submit=on_submit>
-                <h2>{move || state.locale().strings().modal_add_contact_title}</h2>
-                <p class="hint-text">{move || state.locale().strings().modal_add_contact_hint}</p>
-                <div class="field">
-                    <textarea
-                        class="input"
-                        rows="3"
-                        placeholder=move || state.locale().strings().modal_add_contact_placeholder
-                        prop:value=move || ticket_input.get()
-                        on:input=move |ev| ticket_input.set(event_target_value(&ev))
-                    ></textarea>
+        <div
+            class="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            on:click=move |_| state.active_modal.set(ActiveModal::None)
+        >
+            <form
+                class="modal-card"
+                on:click=move |ev: MouseEvent| ev.stop_propagation()
+                on:submit=on_submit
+            >
+                <div class="modal-header">
+                    <h2>{move || state.locale().strings().modal_add_contact_title}</h2>
+                    <button
+                        class="icon-btn"
+                        type="button"
+                        aria-label=move || state.locale().strings().btn_close
+                        on:click=move |_| state.active_modal.set(ActiveModal::None)
+                    >
+                        {icon_x()}
+                    </button>
+                </div>
+                <div class="modal-body">
+                    <p class="hint-text">{move || state.locale().strings().modal_add_contact_hint}</p>
+                    <div class="field">
+                        <textarea
+                            class="input mono"
+                            rows="3"
+                            placeholder=move || state.locale().strings().modal_add_contact_placeholder
+                            prop:value=move || ticket_input.get()
+                            on:input=move |ev| ticket_input.set(event_target_value(&ev))
+                        ></textarea>
+                    </div>
                 </div>
                 <div class="modal-actions">
                     <button
-                        class="btn"
+                        class="btn ghost"
                         type="button"
                         on:click=move |_| state.active_modal.set(ActiveModal::None)
                     >
@@ -311,95 +369,119 @@ fn MyTicketModal() -> impl IntoView {
     });
 
     view! {
-        <div class="modal-backdrop" role="dialog" aria-modal="true">
-            <div class="modal-card">
-                <h2>{move || state.locale().strings().modal_my_ticket_title}</h2>
+        <div
+            class="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            on:click=move |_| state.active_modal.set(ActiveModal::None)
+        >
+            <div class="modal-card" on:click=move |ev: MouseEvent| ev.stop_propagation()>
+                <div class="modal-header">
+                    <h2>{move || state.locale().strings().modal_my_ticket_title}</h2>
+                    <button
+                        class="icon-btn"
+                        type="button"
+                        aria-label=move || state.locale().strings().btn_close
+                        on:click=move |_| state.active_modal.set(ActiveModal::None)
+                    >
+                        {icon_x()}
+                    </button>
+                </div>
 
-                <label class="checkbox-row">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || include_direct.get()
-                        on:change=move |ev| {
-                            let val = event_target_checked(&ev);
-                            include_direct.set(val);
-                            generate(val);
-                        }
-                    />
-                    <span>{move || state.locale().strings().modal_my_ticket_include_direct}</span>
-                </label>
+                <div class="modal-body">
+                    <label class="checkbox-row">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || include_direct.get()
+                            on:change=move |ev| {
+                                let val = event_target_checked(&ev);
+                                include_direct.set(val);
+                                generate(val);
+                            }
+                        />
+                        <span>{move || state.locale().strings().modal_my_ticket_include_direct}</span>
+                    </label>
 
-                <Show when=move || include_direct.get()>
-                    <p class="warn-text">{move || state.locale().strings().modal_my_ticket_privacy_warn}</p>
-                </Show>
+                    <Show when=move || include_direct.get()>
+                        <p class="warn-text">{move || state.locale().strings().modal_my_ticket_privacy_warn}</p>
+                    </Show>
+
+                    {move || {
+                        let info = ticket_info.get()?;
+                        // SVG is locally generated by our own Rust backend (`qrcode`), never from a peer.
+                        Some(view! {
+                            <div class="qr-box" inner_html=info.qr_svg></div>
+                            <div class="field">
+                                <textarea class="input mono" rows="3" readonly prop:value=info.ticket></textarea>
+                            </div>
+
+                            <div class="short-invite-panel">
+                                <div class="short-invite-header">
+                                    <span class="short-invite-title">
+                                        {move || state.locale().strings().short_invite_title}
+                                    </span>
+                                    <button
+                                        class="btn small"
+                                        type="button"
+                                        disabled=move || short_busy.get()
+                                        on:click=generate_short
+                                    >
+                                        {move || state.locale().strings().short_invite_generate}
+                                    </button>
+                                </div>
+                                {move || {
+                                    let has_mailbox = state
+                                        .settings
+                                        .get()
+                                        .mailbox_url
+                                        .as_deref()
+                                        .is_some_and(|u| !u.trim().is_empty());
+                                    if let Some(si) = short_invite.get() {
+                                        let code_copy = si.code.clone();
+                                        view! {
+                                            <div class="short-code-row">
+                                                <span class="short-code-digits">{si.code}</span>
+                                                <button
+                                                    class="btn small primary"
+                                                    type="button"
+                                                    on:click=move |_| {
+                                                        ipc::copy_to_clipboard(code_copy.clone());
+                                                        short_copied.set(true);
+                                                    }
+                                                >
+                                                    {move || {
+                                                        if short_copied.get() {
+                                                            state.locale().strings().btn_copied
+                                                        } else {
+                                                            state.locale().strings().btn_copy
+                                                        }
+                                                    }}
+                                                </button>
+                                            </div>
+                                            <p class="hint-text">{move || state.locale().strings().short_invite_hint}</p>
+                                        }
+                                        .into_any()
+                                    } else if !has_mailbox {
+                                        view! {
+                                            <p class="hint-text">{move || state.locale().strings().short_invite_need_mailbox}</p>
+                                        }
+                                        .into_any()
+                                    } else {
+                                        view! {
+                                            <p class="hint-text">{move || state.locale().strings().short_invite_hint}</p>
+                                        }
+                                        .into_any()
+                                    }
+                                }}
+                            </div>
+                        })
+                    }}
+                </div>
 
                 {move || {
                     let info = ticket_info.get()?;
                     let ticket_copy = info.ticket.clone();
-                    // SVG is locally generated by our own Rust backend (`qrcode`), never from a peer.
                     Some(view! {
-                        <div class="qr-box" inner_html=info.qr_svg></div>
-                        <div class="field">
-                            <textarea class="input" rows="3" readonly prop:value=info.ticket></textarea>
-                        </div>
-
-                        <div class="short-invite-panel">
-                            <div class="short-invite-header">
-                                <strong>{move || state.locale().strings().short_invite_title}</strong>
-                                <button
-                                    class="btn"
-                                    type="button"
-                                    disabled=move || short_busy.get()
-                                    on:click=generate_short
-                                >
-                                    {move || state.locale().strings().short_invite_generate}
-                                </button>
-                            </div>
-                            {move || {
-                                let has_mailbox = state
-                                    .settings
-                                    .get()
-                                    .mailbox_url
-                                    .as_deref()
-                                    .is_some_and(|u| !u.trim().is_empty());
-                                if let Some(si) = short_invite.get() {
-                                    let code_copy = si.code.clone();
-                                    view! {
-                                        <div class="short-code-row">
-                                            <span class="short-code-digits">{si.code}</span>
-                                            <button
-                                                class="btn primary"
-                                                type="button"
-                                                on:click=move |_| {
-                                                    ipc::copy_to_clipboard(code_copy.clone());
-                                                    short_copied.set(true);
-                                                }
-                                            >
-                                                {move || {
-                                                    if short_copied.get() {
-                                                        state.locale().strings().btn_copied
-                                                    } else {
-                                                        state.locale().strings().btn_copy
-                                                    }
-                                                }}
-                                            </button>
-                                        </div>
-                                        <p class="hint-text">{move || state.locale().strings().short_invite_hint}</p>
-                                    }
-                                    .into_any()
-                                } else if !has_mailbox {
-                                    view! {
-                                        <p class="hint-text">{move || state.locale().strings().short_invite_need_mailbox}</p>
-                                    }
-                                    .into_any()
-                                } else {
-                                    view! {
-                                        <p class="hint-text">{move || state.locale().strings().short_invite_hint}</p>
-                                    }
-                                    .into_any()
-                                }
-                            }}
-                        </div>
-
                         <div class="modal-actions">
                             <button
                                 class="btn"
@@ -424,13 +506,6 @@ fn MyTicketModal() -> impl IntoView {
                                     }
                                 }}
                             </button>
-                            <button
-                                class="btn"
-                                type="button"
-                                on:click=move |_| state.active_modal.set(ActiveModal::None)
-                            >
-                                {move || state.locale().strings().btn_close}
-                            </button>
                         </div>
                     })
                 }}
@@ -449,15 +524,32 @@ fn SafetyNumberModal(
     let pid_verify = peer_id.clone();
 
     view! {
-        <div class="modal-backdrop" role="dialog" aria-modal="true">
-            <div class="modal-card">
-                <h2>{move || state.locale().strings().modal_safety_title} " — " {peer_name}</h2>
-                <p class="hint-text">{move || state.locale().strings().modal_safety_desc}</p>
-                <div class="safety-digits">{info.formatted}</div>
-                <div class="qr-box" inner_html=info.qr_svg></div>
+        <div
+            class="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            on:click=move |_| state.active_modal.set(ActiveModal::None)
+        >
+            <div class="modal-card" on:click=move |ev: MouseEvent| ev.stop_propagation()>
+                <div class="modal-header">
+                    <h2>{move || state.locale().strings().modal_safety_title} " — " {peer_name}</h2>
+                    <button
+                        class="icon-btn"
+                        type="button"
+                        aria-label=move || state.locale().strings().btn_close
+                        on:click=move |_| state.active_modal.set(ActiveModal::None)
+                    >
+                        {icon_x()}
+                    </button>
+                </div>
+                <div class="modal-body">
+                    <p class="hint-text">{move || state.locale().strings().modal_safety_desc}</p>
+                    <div class="safety-digits">{info.formatted}</div>
+                    <div class="qr-box" inner_html=info.qr_svg></div>
+                </div>
                 <div class="modal-actions">
                     <button
-                        class="btn"
+                        class="btn ghost"
                         type="button"
                         on:click=move |_| state.active_modal.set(ActiveModal::None)
                     >
@@ -565,313 +657,356 @@ fn SettingsModal() -> impl IntoView {
     };
 
     view! {
-        <div class="modal-backdrop" role="dialog" aria-modal="true">
-            <form class="modal-card" on:submit=on_save>
-                <h2>{move || state.locale().strings().modal_settings_title}</h2>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_display_name}</label>
-                    <input
-                        class="input"
-                        type="text"
-                        prop:value=move || display_name.get()
-                        on:input=move |ev| display_name.set(event_target_value(&ev))
-                    />
-                </div>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_download_dir}</label>
-                    <div style="display: flex; gap: 8px;">
-                        <input
-                            class="input"
-                            type="text"
-                            prop:value=move || download_dir.get()
-                            on:input=move |ev| download_dir.set(event_target_value(&ev))
-                        />
-                        <button
-                            class="btn"
-                            type="button"
-                            on:click=move |_| {
-                                spawn_local(async move {
-                                    if let Ok(Some(dir)) = ipc::pick_directory_path().await {
-                                        download_dir.set(dir);
-                                    }
-                                });
-                            }
-                        >
-                            {move || state.locale().strings().btn_choose_folder}
-                        </button>
-                    </div>
-                </div>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_language}</label>
-                    <select
-                        class="select"
-                        on:change=move |ev| {
-                            let lang = match event_target_value(&ev).as_str() {
-                                "vi" => Language::Vi,
-                                "en" => Language::En,
-                                _ => Language::System,
-                            };
-                            language.set(lang);
-                        }
-                    >
-                        <option value="system" selected=move || language.get() == Language::System>
-                            {move || state.locale().strings().settings_lang_system}
-                        </option>
-                        <option value="vi" selected=move || language.get() == Language::Vi>
-                            {move || state.locale().strings().settings_lang_vi}
-                        </option>
-                        <option value="en" selected=move || language.get() == Language::En>
-                            {move || state.locale().strings().settings_lang_en}
-                        </option>
-                    </select>
-                </div>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_theme}</label>
-                    <select
-                        class="select"
-                        on:change=move |ev| {
-                            let next = match event_target_value(&ev).as_str() {
-                                "light" => Theme::Light,
-                                "system" => Theme::System,
-                                _ => Theme::Dark,
-                            };
-                            theme.set(next);
-                        }
-                    >
-                        <option value="dark" selected=move || theme.get() == Theme::Dark>
-                            {move || state.locale().strings().theme_dark}
-                        </option>
-                        <option value="light" selected=move || theme.get() == Theme::Light>
-                            {move || state.locale().strings().theme_light}
-                        </option>
-                        <option value="system" selected=move || theme.get() == Theme::System>
-                            {move || state.locale().strings().theme_system}
-                        </option>
-                    </select>
-                </div>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_max_concurrent}</label>
-                    <input
-                        class="input"
-                        type="number"
-                        min="1"
-                        max="32"
-                        prop:value=move || max_concurrent.get()
-                        on:input=move |ev| max_concurrent.set(event_target_value(&ev))
-                    />
-                </div>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_orphan_days}</label>
-                    <input
-                        class="input"
-                        type="number"
-                        min="0"
-                        max="3650"
-                        prop:value=move || orphan_days.get()
-                        on:input=move |ev| orphan_days.set(event_target_value(&ev))
-                    />
-                </div>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_upload_limit}</label>
-                    <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px;">
-                        <button class="btn small" type="button" on:click=move |_| upload_limit.set("0".to_owned())>
-                            {move || state.locale().strings().bandwidth_unlimited}
-                        </button>
-                        <button class="btn small" type="button" on:click=move |_| upload_limit.set("1024".to_owned())>
-                            "1 MB/s"
-                        </button>
-                        <button class="btn small" type="button" on:click=move |_| upload_limit.set("5120".to_owned())>
-                            "5 MB/s"
-                        </button>
-                        <button class="btn small" type="button" on:click=move |_| upload_limit.set("10240".to_owned())>
-                            "10 MB/s"
-                        </button>
-                    </div>
-                    <input
-                        class="input"
-                        type="number"
-                        min="0"
-                        max="10000000"
-                        prop:value=move || upload_limit.get()
-                        on:input=move |ev| upload_limit.set(event_target_value(&ev))
-                    />
-                </div>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_download_limit}</label>
-                    <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px;">
-                        <button class="btn small" type="button" on:click=move |_| download_limit.set("0".to_owned())>
-                            {move || state.locale().strings().bandwidth_unlimited}
-                        </button>
-                        <button class="btn small" type="button" on:click=move |_| download_limit.set("1024".to_owned())>
-                            "1 MB/s"
-                        </button>
-                        <button class="btn small" type="button" on:click=move |_| download_limit.set("5120".to_owned())>
-                            "5 MB/s"
-                        </button>
-                        <button class="btn small" type="button" on:click=move |_| download_limit.set("10240".to_owned())>
-                            "10 MB/s"
-                        </button>
-                    </div>
-                    <input
-                        class="input"
-                        type="number"
-                        min="0"
-                        max="10000000"
-                        prop:value=move || download_limit.get()
-                        on:input=move |ev| download_limit.set(event_target_value(&ev))
-                    />
-                </div>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().settings_mailbox_url}</label>
-                    <input
-                        class="input"
-                        type="text"
-                        placeholder="http://127.0.0.1:8787"
-                        prop:value=move || mailbox_url.get()
-                        on:input=move |ev| mailbox_url.set(event_target_value(&ev))
-                    />
-                </div>
-
-                <label class="checkbox-row">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || mdns_enabled.get()
-                        on:change=move |ev| mdns_enabled.set(event_target_checked(&ev))
-                    />
-                    <span>{move || state.locale().strings().settings_mdns}</span>
-                </label>
-
-                <label class="checkbox-row">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || minimize_to_tray.get()
-                        on:change=move |ev| minimize_to_tray.set(event_target_checked(&ev))
-                    />
-                    <span>{move || state.locale().strings().settings_minimize_tray}</span>
-                </label>
-
-                <label class="checkbox-row">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || auto_resume_transfers.get()
-                        on:change=move |ev| auto_resume_transfers.set(event_target_checked(&ev))
-                    />
-                    <span>{move || state.locale().strings().settings_auto_resume}</span>
-                </label>
-
-                <label class="checkbox-row">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || notifications_enabled.get()
-                        on:change=move |ev| notifications_enabled.set(event_target_checked(&ev))
-                    />
-                    <span>{move || state.locale().strings().settings_notifications}</span>
-                </label>
-
-                <div class="field" style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;">
+        <div
+            class="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            on:click=move |_| state.active_modal.set(ActiveModal::None)
+        >
+            <form
+                class="modal-card wide"
+                on:click=move |ev: MouseEvent| ev.stop_propagation()
+                on:submit=on_save
+            >
+                <div class="modal-header">
+                    <h2>{move || state.locale().strings().modal_settings_title}</h2>
                     <button
-                        class="btn small"
+                        class="icon-btn"
                         type="button"
-                        on:click=move |_| {
-                            spawn_local(async move {
-                                match ipc::export_diagnostic_logs().await {
-                                    Ok(path) => export_status.set(Some(path)),
-                                    Err(err) => state.show_error(err),
-                                }
-                            });
-                        }
+                        aria-label=move || state.locale().strings().btn_close
+                        on:click=move |_| state.active_modal.set(ActiveModal::None)
                     >
-                        {move || state.locale().strings().btn_export_logs}
-                    </button>
-                    <button
-                        class="btn small"
-                        type="button"
-                        disabled=move || update_busy.get()
-                        on:click=move |_| {
-                            update_busy.set(true);
-                            spawn_local(async move {
-                                match ipc::check_update().await {
-                                    Ok(res) => update_status.set(Some(res)),
-                                    Err(err) => state.show_error(err),
-                                }
-                                update_busy.set(false);
-                            });
-                        }
-                    >
-                        {move || {
-                            if update_busy.get() {
-                                state.locale().strings().update_checking
-                            } else {
-                                state.locale().strings().btn_check_update
-                            }
-                        }}
+                        {icon_x()}
                     </button>
                 </div>
-                {move || {
-                    let res = update_status.get()?;
-                    let s = state.locale().strings();
-                    if !res.configured {
-                        Some(view! {
-                            <p class="hint-text" style="margin-top: 6px;">
-                                {s.update_not_configured} " (v" {res.current_version} ")"
-                            </p>
-                        }.into_any())
-                    } else if res.available {
-                        let ver = res.version.unwrap_or_default();
-                        Some(view! {
-                            <div class="field" style="margin-top: 6px;">
-                                <p class="hint-text">
-                                    {s.update_available_prefix} " v" {ver}
-                                </p>
+
+                <div class="modal-body">
+                    <div class="modal-section first">
+                        <p class="modal-section-title">
+                            {move || state.locale().strings().section_settings_general}
+                        </p>
+
+                        <div class="field">
+                            <label>{move || state.locale().strings().settings_display_name}</label>
+                            <input
+                                class="input"
+                                type="text"
+                                prop:value=move || display_name.get()
+                                on:input=move |ev| display_name.set(event_target_value(&ev))
+                            />
+                        </div>
+
+                        <div class="field">
+                            <label>{move || state.locale().strings().settings_download_dir}</label>
+                            <div class="input-row">
+                                <input
+                                    class="input"
+                                    type="text"
+                                    prop:value=move || download_dir.get()
+                                    on:input=move |ev| download_dir.set(event_target_value(&ev))
+                                />
                                 <button
-                                    class="btn small primary"
+                                    class="btn"
                                     type="button"
-                                    disabled=move || update_busy.get()
                                     on:click=move |_| {
-                                        update_busy.set(true);
                                         spawn_local(async move {
-                                            if let Err(err) = ipc::install_update(false).await {
-                                                state.show_error(err);
-                                                update_busy.set(false);
+                                            if let Ok(Some(dir)) = ipc::pick_directory_path().await {
+                                                download_dir.set(dir);
                                             }
                                         });
                                     }
                                 >
-                                    {move || state.locale().strings().btn_install_update}
+                                    {move || state.locale().strings().btn_choose_folder}
                                 </button>
                             </div>
-                        }.into_any())
-                    } else {
-                        Some(view! {
-                            <p class="hint-text" style="margin-top: 6px;">
-                                {s.update_up_to_date} " (v" {res.current_version} ")"
-                            </p>
-                        }.into_any())
-                    }
-                }}
-                {move || {
-                    let path = export_status.get()?;
-                    Some(view! {
-                        <p class="hint-text" style="margin-top: 6px;">
-                            {move || state.locale().strings().logs_exported_prefix}
-                            " "
-                            <code>{path}</code>
+                        </div>
+
+                        <div class="field-grid-2">
+                            <div class="field">
+                                <label>{move || state.locale().strings().settings_language}</label>
+                                <select
+                                    class="select"
+                                    on:change=move |ev| {
+                                        let lang = match event_target_value(&ev).as_str() {
+                                            "vi" => Language::Vi,
+                                            "en" => Language::En,
+                                            _ => Language::System,
+                                        };
+                                        language.set(lang);
+                                    }
+                                >
+                                    <option value="system" selected=move || language.get() == Language::System>
+                                        {move || state.locale().strings().settings_lang_system}
+                                    </option>
+                                    <option value="vi" selected=move || language.get() == Language::Vi>
+                                        {move || state.locale().strings().settings_lang_vi}
+                                    </option>
+                                    <option value="en" selected=move || language.get() == Language::En>
+                                        {move || state.locale().strings().settings_lang_en}
+                                    </option>
+                                </select>
+                            </div>
+
+                            <div class="field">
+                                <label>{move || state.locale().strings().settings_theme}</label>
+                                <select
+                                    class="select"
+                                    on:change=move |ev| {
+                                        let next = match event_target_value(&ev).as_str() {
+                                            "light" => Theme::Light,
+                                            "system" => Theme::System,
+                                            _ => Theme::Dark,
+                                        };
+                                        theme.set(next);
+                                    }
+                                >
+                                    <option value="dark" selected=move || theme.get() == Theme::Dark>
+                                        {move || state.locale().strings().theme_dark}
+                                    </option>
+                                    <option value="light" selected=move || theme.get() == Theme::Light>
+                                        {move || state.locale().strings().theme_light}
+                                    </option>
+                                    <option value="system" selected=move || theme.get() == Theme::System>
+                                        {move || state.locale().strings().theme_system}
+                                    </option>
+                                </select>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="modal-section">
+                        <p class="modal-section-title">
+                            {move || state.locale().strings().section_settings_transfers}
                         </p>
-                    })
-                }}
+
+                        <div class="field-grid-2">
+                            <div class="field">
+                                <label>{move || state.locale().strings().settings_max_concurrent}</label>
+                                <input
+                                    class="input"
+                                    type="number"
+                                    min="1"
+                                    max="32"
+                                    prop:value=move || max_concurrent.get()
+                                    on:input=move |ev| max_concurrent.set(event_target_value(&ev))
+                                />
+                            </div>
+                            <div class="field">
+                                <label>{move || state.locale().strings().settings_orphan_days}</label>
+                                <input
+                                    class="input"
+                                    type="number"
+                                    min="0"
+                                    max="3650"
+                                    prop:value=move || orphan_days.get()
+                                    on:input=move |ev| orphan_days.set(event_target_value(&ev))
+                                />
+                            </div>
+                        </div>
+
+                        <div class="field">
+                            <label>{move || state.locale().strings().settings_upload_limit}</label>
+                            <div class="preset-row">
+                                <button class="btn small" type="button" on:click=move |_| upload_limit.set("0".to_owned())>
+                                    {move || state.locale().strings().bandwidth_unlimited}
+                                </button>
+                                <button class="btn small mono" type="button" on:click=move |_| upload_limit.set("1024".to_owned())>
+                                    "1 MB/s"
+                                </button>
+                                <button class="btn small mono" type="button" on:click=move |_| upload_limit.set("5120".to_owned())>
+                                    "5 MB/s"
+                                </button>
+                                <button class="btn small mono" type="button" on:click=move |_| upload_limit.set("10240".to_owned())>
+                                    "10 MB/s"
+                                </button>
+                            </div>
+                            <input
+                                class="input"
+                                type="number"
+                                min="0"
+                                max="10000000"
+                                prop:value=move || upload_limit.get()
+                                on:input=move |ev| upload_limit.set(event_target_value(&ev))
+                            />
+                        </div>
+
+                        <div class="field">
+                            <label>{move || state.locale().strings().settings_download_limit}</label>
+                            <div class="preset-row">
+                                <button class="btn small" type="button" on:click=move |_| download_limit.set("0".to_owned())>
+                                    {move || state.locale().strings().bandwidth_unlimited}
+                                </button>
+                                <button class="btn small mono" type="button" on:click=move |_| download_limit.set("1024".to_owned())>
+                                    "1 MB/s"
+                                </button>
+                                <button class="btn small mono" type="button" on:click=move |_| download_limit.set("5120".to_owned())>
+                                    "5 MB/s"
+                                </button>
+                                <button class="btn small mono" type="button" on:click=move |_| download_limit.set("10240".to_owned())>
+                                    "10 MB/s"
+                                </button>
+                            </div>
+                            <input
+                                class="input"
+                                type="number"
+                                min="0"
+                                max="10000000"
+                                prop:value=move || download_limit.get()
+                                on:input=move |ev| download_limit.set(event_target_value(&ev))
+                            />
+                        </div>
+                    </div>
+
+                    <div class="modal-section">
+                        <p class="modal-section-title">
+                            {move || state.locale().strings().section_settings_network}
+                        </p>
+
+                        <div class="field">
+                            <label>{move || state.locale().strings().settings_mailbox_url}</label>
+                            <input
+                                class="input mono"
+                                type="text"
+                                placeholder="http://127.0.0.1:8787"
+                                prop:value=move || mailbox_url.get()
+                                on:input=move |ev| mailbox_url.set(event_target_value(&ev))
+                            />
+                        </div>
+
+                        <label class="checkbox-row">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || mdns_enabled.get()
+                                on:change=move |ev| mdns_enabled.set(event_target_checked(&ev))
+                            />
+                            <span>{move || state.locale().strings().settings_mdns}</span>
+                        </label>
+
+                        <label class="checkbox-row">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || minimize_to_tray.get()
+                                on:change=move |ev| minimize_to_tray.set(event_target_checked(&ev))
+                            />
+                            <span>{move || state.locale().strings().settings_minimize_tray}</span>
+                        </label>
+
+                        <label class="checkbox-row">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || auto_resume_transfers.get()
+                                on:change=move |ev| auto_resume_transfers.set(event_target_checked(&ev))
+                            />
+                            <span>{move || state.locale().strings().settings_auto_resume}</span>
+                        </label>
+
+                        <label class="checkbox-row">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || notifications_enabled.get()
+                                on:change=move |ev| notifications_enabled.set(event_target_checked(&ev))
+                            />
+                            <span>{move || state.locale().strings().settings_notifications}</span>
+                        </label>
+
+                        <div class="preset-row">
+                            <button
+                                class="btn small"
+                                type="button"
+                                on:click=move |_| {
+                                    spawn_local(async move {
+                                        match ipc::export_diagnostic_logs().await {
+                                            Ok(path) => export_status.set(Some(path)),
+                                            Err(err) => state.show_error(err),
+                                        }
+                                    });
+                                }
+                            >
+                                {move || state.locale().strings().btn_export_logs}
+                            </button>
+                            <button
+                                class="btn small"
+                                type="button"
+                                disabled=move || update_busy.get()
+                                on:click=move |_| {
+                                    update_busy.set(true);
+                                    spawn_local(async move {
+                                        match ipc::check_update().await {
+                                            Ok(res) => update_status.set(Some(res)),
+                                            Err(err) => state.show_error(err),
+                                        }
+                                        update_busy.set(false);
+                                    });
+                                }
+                            >
+                                {move || {
+                                    if update_busy.get() {
+                                        state.locale().strings().update_checking
+                                    } else {
+                                        state.locale().strings().btn_check_update
+                                    }
+                                }}
+                            </button>
+                        </div>
+
+                        {move || {
+                            let res = update_status.get()?;
+                            let s = state.locale().strings();
+                            if !res.configured {
+                                Some(view! {
+                                    <p class="hint-text">
+                                        {s.update_not_configured} " · v" {res.current_version}
+                                    </p>
+                                }.into_any())
+                            } else if res.available {
+                                let ver = res.version.unwrap_or_default();
+                                Some(view! {
+                                    <div class="input-row">
+                                        <p class="hint-text">
+                                            {s.update_available_prefix} " v" {ver}
+                                        </p>
+                                        <button
+                                            class="btn small primary"
+                                            type="button"
+                                            disabled=move || update_busy.get()
+                                            on:click=move |_| {
+                                                update_busy.set(true);
+                                                spawn_local(async move {
+                                                    if let Err(err) = ipc::install_update(false).await {
+                                                        state.show_error(err);
+                                                        update_busy.set(false);
+                                                    }
+                                                });
+                                            }
+                                        >
+                                            {move || state.locale().strings().btn_install_update}
+                                        </button>
+                                    </div>
+                                }.into_any())
+                            } else {
+                                Some(view! {
+                                    <p class="hint-text">
+                                        {s.update_up_to_date} " · v" {res.current_version}
+                                    </p>
+                                }.into_any())
+                            }
+                        }}
+                        {move || {
+                            let path = export_status.get()?;
+                            Some(view! {
+                                <p class="hint-text">
+                                    {move || state.locale().strings().logs_exported_prefix}
+                                    " "
+                                    <code>{path}</code>
+                                </p>
+                            })
+                        }}
+                    </div>
+                </div>
 
                 <div class="modal-actions">
                     <button
-                        class="btn"
+                        class="btn ghost"
                         type="button"
                         on:click=move |_| state.active_modal.set(ActiveModal::None)
                     >
@@ -958,73 +1093,94 @@ fn MultiSendModal() -> impl IntoView {
     };
 
     view! {
-        <div class="modal-backdrop" role="dialog" aria-modal="true">
-            <form class="modal-card" on:submit=on_send>
-                <h2>{move || state.locale().strings().modal_multi_send_title}</h2>
+        <div
+            class="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            on:click=move |_| state.active_modal.set(ActiveModal::None)
+        >
+            <form
+                class="modal-card"
+                on:click=move |ev: MouseEvent| ev.stop_propagation()
+                on:submit=on_send
+            >
+                <div class="modal-header">
+                    <h2>{move || state.locale().strings().modal_multi_send_title}</h2>
+                    <button
+                        class="icon-btn"
+                        type="button"
+                        aria-label=move || state.locale().strings().btn_close
+                        on:click=move |_| state.active_modal.set(ActiveModal::None)
+                    >
+                        {icon_x()}
+                    </button>
+                </div>
 
-                <div class="field">
-                    <label>{move || state.locale().strings().multi_send_select_peers}</label>
-                    <div style="display: flex; flex-direction: column; gap: 6px; max-height: 160px; overflow-y: auto;">
-                        <For
-                            each=move || state.contacts.get()
-                            key=|c| c.peer_id.clone()
-                            children=move |contact| {
-                                let pid_check = contact.peer_id.clone();
-                                let pid_toggle = contact.peer_id.clone();
-                                view! {
-                                    <label class="checkbox-row">
-                                        <input
-                                            type="checkbox"
-                                            prop:checked=move || selected_peers.get().contains(&pid_check)
-                                            on:change=move |ev| {
-                                                toggle_peer(pid_toggle.clone(), event_target_checked(&ev));
-                                            }
-                                        />
-                                        <span>{contact.display_name}</span>
-                                    </label>
+                <div class="modal-body">
+                    <div class="field">
+                        <label>{move || state.locale().strings().multi_send_select_peers}</label>
+                        <div class="scroll-list">
+                            <For
+                                each=move || state.contacts.get()
+                                key=|c| c.peer_id.clone()
+                                children=move |contact| {
+                                    let pid_check = contact.peer_id.clone();
+                                    let pid_toggle = contact.peer_id.clone();
+                                    view! {
+                                        <label class="checkbox-row">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || selected_peers.get().contains(&pid_check)
+                                                on:change=move |ev| {
+                                                    toggle_peer(pid_toggle.clone(), event_target_checked(&ev));
+                                                }
+                                            />
+                                            <span>{contact.display_name}</span>
+                                        </label>
+                                    }
                                 }
-                            }
-                        />
+                            />
+                        </div>
                     </div>
-                </div>
 
-                <div class="field" style="display: flex; gap: 8px; flex-wrap: wrap;">
-                    <button class="btn" type="button" on:click=on_pick_files>
-                        {move || state.locale().strings().multi_send_pick_files}
-                    </button>
-                    <button class="btn" type="button" on:click=on_pick_folder>
-                        {move || state.locale().strings().multi_send_pick_folder}
-                    </button>
-                </div>
+                    <div class="preset-row">
+                        <button class="btn" type="button" on:click=on_pick_files>
+                            {move || state.locale().strings().multi_send_pick_files}
+                        </button>
+                        <button class="btn" type="button" on:click=on_pick_folder>
+                            {move || state.locale().strings().multi_send_pick_folder}
+                        </button>
+                    </div>
 
-                {move || {
-                    if let Some(dir) = selected_folder.get() {
-                        Some(view! {
-                            <p class="hint-text">
-                                {move || state.locale().strings().multi_send_selected_label}
-                                " "
-                                <code>{dir}</code>
-                            </p>
-                        }.into_any())
-                    } else {
-                        let count = selected_files.get().len();
-                        if count > 0 {
+                    {move || {
+                        if let Some(dir) = selected_folder.get() {
                             Some(view! {
                                 <p class="hint-text">
                                     {move || state.locale().strings().multi_send_selected_label}
-                                    " "
-                                    {count}
+                                    ": "
+                                    <code>{dir}</code>
                                 </p>
                             }.into_any())
                         } else {
-                            None
+                            let count = selected_files.get().len();
+                            if count > 0 {
+                                Some(view! {
+                                    <p class="hint-text tabular">
+                                        {move || state.locale().strings().multi_send_selected_label}
+                                        ": "
+                                        {count}
+                                    </p>
+                                }.into_any())
+                            } else {
+                                None
+                            }
                         }
-                    }
-                }}
+                    }}
+                </div>
 
                 <div class="modal-actions">
                     <button
-                        class="btn"
+                        class="btn ghost"
                         type="button"
                         on:click=move |_| state.active_modal.set(ActiveModal::None)
                     >
@@ -1084,49 +1240,70 @@ fn CreateGroupModal() -> impl IntoView {
     };
 
     view! {
-        <div class="modal-backdrop" role="dialog" aria-modal="true">
-            <form class="modal-card" on:submit=on_create>
-                <h2>{move || state.locale().strings().modal_create_group_title}</h2>
-
-                <div class="field">
-                    <label>{move || state.locale().strings().group_name_label}</label>
-                    <input
-                        class="input"
-                        type="text"
-                        prop:value=move || group_name.get()
-                        on:input=move |ev| group_name.set(event_target_value(&ev))
-                    />
+        <div
+            class="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            on:click=move |_| state.active_modal.set(ActiveModal::None)
+        >
+            <form
+                class="modal-card"
+                on:click=move |ev: MouseEvent| ev.stop_propagation()
+                on:submit=on_create
+            >
+                <div class="modal-header">
+                    <h2>{move || state.locale().strings().modal_create_group_title}</h2>
+                    <button
+                        class="icon-btn"
+                        type="button"
+                        aria-label=move || state.locale().strings().btn_close
+                        on:click=move |_| state.active_modal.set(ActiveModal::None)
+                    >
+                        {icon_x()}
+                    </button>
                 </div>
 
-                <div class="field">
-                    <label>{move || state.locale().strings().group_members_label}</label>
-                    <div style="display: flex; flex-direction: column; gap: 6px; max-height: 160px; overflow-y: auto;">
-                        <For
-                            each=move || state.contacts.get()
-                            key=|c| c.peer_id.clone()
-                            children=move |contact| {
-                                let pid_check = contact.peer_id.clone();
-                                let pid_toggle = contact.peer_id.clone();
-                                view! {
-                                    <label class="checkbox-row">
-                                        <input
-                                            type="checkbox"
-                                            prop:checked=move || selected_members.get().contains(&pid_check)
-                                            on:change=move |ev| {
-                                                toggle_member(pid_toggle.clone(), event_target_checked(&ev));
-                                            }
-                                        />
-                                        <span>{contact.display_name}</span>
-                                    </label>
-                                }
-                            }
+                <div class="modal-body">
+                    <div class="field">
+                        <label>{move || state.locale().strings().group_name_label}</label>
+                        <input
+                            class="input"
+                            type="text"
+                            prop:value=move || group_name.get()
+                            on:input=move |ev| group_name.set(event_target_value(&ev))
                         />
+                    </div>
+
+                    <div class="field">
+                        <label>{move || state.locale().strings().group_members_label}</label>
+                        <div class="scroll-list">
+                            <For
+                                each=move || state.contacts.get()
+                                key=|c| c.peer_id.clone()
+                                children=move |contact| {
+                                    let pid_check = contact.peer_id.clone();
+                                    let pid_toggle = contact.peer_id.clone();
+                                    view! {
+                                        <label class="checkbox-row">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || selected_members.get().contains(&pid_check)
+                                                on:change=move |ev| {
+                                                    toggle_member(pid_toggle.clone(), event_target_checked(&ev));
+                                                }
+                                            />
+                                            <span>{contact.display_name}</span>
+                                        </label>
+                                    }
+                                }
+                            />
+                        </div>
                     </div>
                 </div>
 
                 <div class="modal-actions">
                     <button
-                        class="btn"
+                        class="btn ghost"
                         type="button"
                         on:click=move |_| state.active_modal.set(ActiveModal::None)
                     >
@@ -1151,55 +1328,72 @@ fn LinkedDevicesModal() -> impl IntoView {
     let syncing = RwSignal::new(false);
 
     view! {
-        <div class="modal-backdrop" role="dialog" aria-modal="true">
-            <div class="modal-card">
-                <h2>{move || state.locale().strings().modal_devices_title}</h2>
+        <div
+            class="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            on:click=move |_| state.active_modal.set(ActiveModal::None)
+        >
+            <div class="modal-card" on:click=move |ev: MouseEvent| ev.stop_propagation()>
+                <div class="modal-header">
+                    <h2>{move || state.locale().strings().modal_devices_title}</h2>
+                    <button
+                        class="icon-btn"
+                        type="button"
+                        aria-label=move || state.locale().strings().btn_close
+                        on:click=move |_| state.active_modal.set(ActiveModal::None)
+                    >
+                        {icon_x()}
+                    </button>
+                </div>
 
-                <div class="field" style="display: flex; flex-direction: column; gap: 8px; max-height: 220px; overflow-y: auto;">
-                    <For
-                        each=move || state.linked_devices.get()
-                        key=|d| (d.device_id.clone(), d.revoked)
-                        children=move |dev| {
-                            let short_dev = crate::format::short_hex_id(&dev.device_id).to_owned();
-                            let dev_id_revoke = dev.device_id.clone();
-                            let is_local = dev.is_local;
-                            let revoked = dev.revoked;
-                            view! {
-                                <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-                                    <div>
-                                        <code>{short_dev}</code>
-                                        {is_local.then(|| view! {
-                                            <span class="badge verified" style="margin-left: 6px;">
-                                                {move || state.locale().strings().device_this_label}
-                                            </span>
-                                        })}
-                                        {revoked.then(|| view! {
-                                            <span class="badge" style="margin-left: 6px;">
-                                                {move || state.locale().strings().device_revoked_label}
-                                            </span>
+                <div class="modal-body">
+                    <div class="scroll-list">
+                        <For
+                            each=move || state.linked_devices.get()
+                            key=|d| (d.device_id.clone(), d.revoked)
+                            children=move |dev| {
+                                let short_dev = short_hex_id(&dev.device_id).to_owned();
+                                let dev_id_revoke = dev.device_id.clone();
+                                let is_local = dev.is_local;
+                                let revoked = dev.revoked;
+                                view! {
+                                    <div class="device-row">
+                                        <div class="device-row-info">
+                                            <code>{short_dev}</code>
+                                            {is_local.then(|| view! {
+                                                <span class="tag verified">
+                                                    {move || state.locale().strings().device_this_label}
+                                                </span>
+                                            })}
+                                            {revoked.then(|| view! {
+                                                <span class="tag">
+                                                    {move || state.locale().strings().device_revoked_label}
+                                                </span>
+                                            })}
+                                        </div>
+                                        {(!is_local && !revoked).then(|| view! {
+                                            <button
+                                                class="btn small danger"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    let id = dev_id_revoke.clone();
+                                                    spawn_local(async move {
+                                                        match ipc::revoke_device(id).await {
+                                                            Ok(()) => state.refresh_linked_devices().await,
+                                                            Err(err) => state.show_error(err),
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                {move || state.locale().strings().btn_revoke_device}
+                                            </button>
                                         })}
                                     </div>
-                                    {(!is_local && !revoked).then(|| view! {
-                                        <button
-                                            class="btn small danger"
-                                            type="button"
-                                            on:click=move |_| {
-                                                let id = dev_id_revoke.clone();
-                                                spawn_local(async move {
-                                                    match ipc::revoke_device(id).await {
-                                                        Ok(()) => state.refresh_linked_devices().await,
-                                                        Err(err) => state.show_error(err),
-                                                    }
-                                                });
-                                            }
-                                        >
-                                            {move || state.locale().strings().btn_revoke_device}
-                                        </button>
-                                    })}
-                                </div>
+                                }
                             }
-                        }
-                    />
+                        />
+                    </div>
                 </div>
 
                 <div class="modal-actions">
@@ -1263,67 +1457,81 @@ fn QuickSearchModal() -> impl IntoView {
     });
 
     view! {
-        <div class="modal-backdrop" role="dialog" aria-modal="true">
-            <div class="modal-card">
-                <h2>{move || state.locale().strings().modal_quick_search_title}</h2>
-                <div class="field">
-                    <input
-                        class="input"
-                        type="text"
-                        autofocus=true
-                        placeholder=move || state.locale().strings().quick_search_placeholder
-                        prop:value=move || query.get()
-                        on:input=move |ev| query.set(event_target_value(&ev))
-                    />
+        <div
+            class="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            on:click=move |_| state.active_modal.set(ActiveModal::None)
+        >
+            <div class="modal-card" on:click=move |ev: MouseEvent| ev.stop_propagation()>
+                <div class="modal-header">
+                    <h2>{move || state.locale().strings().modal_quick_search_title}</h2>
+                    <span class="kbd-group" aria-hidden="true">
+                        <kbd class="kbd">"Esc"</kbd>
+                    </span>
                 </div>
-                <div style="display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow-y: auto;">
-                    <For
-                        each=move || filtered_contacts.get()
-                        key=|c| c.peer_id.clone()
-                        children=move |c| {
-                            let pid = c.peer_id.clone();
-                            view! {
-                                <button
-                                    class="contact-item"
-                                    type="button"
-                                    on:click=move |_| {
-                                        state.select_peer(pid.clone());
-                                        state.active_modal.set(ActiveModal::None);
-                                    }
-                                >
-                                    <span>{c.display_name}</span>
-                                </button>
+
+                <div class="modal-body">
+                    <div class="field">
+                        <input
+                            class="input"
+                            type="text"
+                            autofocus=true
+                            placeholder=move || state.locale().strings().quick_search_placeholder
+                            prop:value=move || query.get()
+                            on:input=move |ev| query.set(event_target_value(&ev))
+                        />
+                    </div>
+                    <div class="scroll-list">
+                        <For
+                            each=move || filtered_contacts.get()
+                            key=|c| c.peer_id.clone()
+                            children=move |c| {
+                                let pid = c.peer_id.clone();
+                                let status = c.status;
+                                view! {
+                                    <button
+                                        class="sidebar-row contact-item"
+                                        type="button"
+                                        on:click=move |_| {
+                                            state.select_peer(pid.clone());
+                                            state.active_modal.set(ActiveModal::None);
+                                        }
+                                    >
+                                        <span class="sidebar-icon-slot">
+                                            <span class=signal_dot_class(status)></span>
+                                        </span>
+                                        <span class="sidebar-row-label">{c.display_name}</span>
+                                        <span class="sidebar-row-meta">
+                                            {move || state.locale().peer_status_label(status)}
+                                        </span>
+                                    </button>
+                                }
                             }
-                        }
-                    />
-                    <For
-                        each=move || filtered_groups.get()
-                        key=|g| g.group_id.clone()
-                        children=move |g| {
-                            let gid = g.group_id.clone();
-                            view! {
-                                <button
-                                    class="contact-item"
-                                    type="button"
-                                    on:click=move |_| {
-                                        state.select_group(gid.clone());
-                                        state.active_modal.set(ActiveModal::None);
-                                    }
-                                >
-                                    <span>{g.name} " " <span class="badge verified">"E2EE"</span></span>
-                                </button>
+                        />
+                        <For
+                            each=move || filtered_groups.get()
+                            key=|g| g.group_id.clone()
+                            children=move |g| {
+                                let gid = g.group_id.clone();
+                                let count = g.members.len();
+                                view! {
+                                    <button
+                                        class="sidebar-row contact-item"
+                                        type="button"
+                                        on:click=move |_| {
+                                            state.select_group(gid.clone());
+                                            state.active_modal.set(ActiveModal::None);
+                                        }
+                                    >
+                                        <span class="sidebar-icon-slot">{icon_hash()}</span>
+                                        <span class="sidebar-row-label">{g.name}</span>
+                                        <span class="sidebar-row-meta">{count}</span>
+                                    </button>
+                                }
                             }
-                        }
-                    />
-                </div>
-                <div class="modal-actions">
-                    <button
-                        class="btn"
-                        type="button"
-                        on:click=move |_| state.active_modal.set(ActiveModal::None)
-                    >
-                        {move || state.locale().strings().btn_close}
-                    </button>
+                        />
+                    </div>
                 </div>
             </div>
         </div>

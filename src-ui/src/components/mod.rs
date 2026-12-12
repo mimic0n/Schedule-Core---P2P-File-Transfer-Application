@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod chat;
+pub mod icons;
 pub mod modals;
 pub mod sidebar;
 pub mod transfer_tray;

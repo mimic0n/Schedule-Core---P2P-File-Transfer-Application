@@ -32,5 +32,6 @@ web-sys = { workspace = true, features = [
     "HtmlInputElement",
     "HtmlTextAreaElement",
     "HtmlSelectElement",
+    "CssStyleDeclaration",
     "KeyboardEvent",
 ] }

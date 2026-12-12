@@ -1,17 +1,30 @@
-//! Main conversation view: header, offline notice, paginated plain-text message
-//! stream, Failed retry, file attach (Tauri dialog), and composer (SPEC §12.1–§12.3).
+//! Main conversation view: Node Overview empty state, header, offline notice,
+//! paginated plain-text message stream, Failed retry, file attach, and composer.
 
 #![cfg(target_arch = "wasm32")]
 
 use leptos::ev::{KeyboardEvent, MouseEvent};
 use leptos::prelude::*;
-use shared::ui_types::{MessageInfo, MessageStatus, PeerStatus};
+use shared::ui_types::{MessageInfo, MessageStatus, PeerStatus, TrustLevel};
 use wasm_bindgen_futures::spawn_local;
 
+use crate::components::icons::{
+    icon_chevron_down, icon_folder, icon_more_horizontal, icon_paperclip, icon_send,
+    icon_shield_check, icon_users, icon_x,
+};
 use crate::components::transfer_tray::TransferTray;
-use crate::format::{format_day_label, format_time_hhmm};
+use crate::format::{format_day_label, format_time_hhmm, peer_initials, short_hex_id};
 use crate::ipc;
 use crate::state::{ActiveModal, AppUiState};
+
+fn signal_dot_class(status: PeerStatus) -> &'static str {
+    match status {
+        PeerStatus::Lan => "signal-dot lan",
+        PeerStatus::Direct => "signal-dot direct",
+        PeerStatus::Relay => "signal-dot relay",
+        PeerStatus::Offline => "signal-dot offline",
+    }
+}
 
 /// Resolves a `PeerId` / `DeviceId` hex string to the user's display name
 /// from the contact list or local identity, falling back to a short hex ID.
@@ -29,7 +42,7 @@ fn resolve_sender_name(state: AppUiState, sender_id: &str) -> String {
     {
         return id.display_name;
     }
-    crate::format::short_hex_id(sender_id).to_owned()
+    short_hex_id(sender_id).to_owned()
 }
 
 /// Returns all peer IDs in the currently selected group excluding the local user.
@@ -52,96 +65,91 @@ fn selected_group_recipients(state: AppUiState) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn icon_paperclip() -> impl IntoView {
+fn node_link_diagram() -> impl IntoView {
     view! {
         <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
+            class="node-diagram-svg"
+            viewBox="0 0 180 120"
             fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
             aria-hidden="true"
         >
-            <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+            <path
+                d="M36 60 C 68 20, 112 20, 144 60"
+                stroke="var(--hairline-strong)"
+                stroke-width="1.25"
+                stroke-dasharray="3 4"
+            />
+            <line
+                x1="44"
+                y1="60"
+                x2="136"
+                y2="60"
+                stroke="var(--accent)"
+                stroke-width="1.5"
+            />
+            <circle cx="90" cy="60" r="3" fill="var(--accent)" />
+            <rect
+                x="16"
+                y="44"
+                width="32"
+                height="32"
+                rx="8"
+                fill="var(--bg-raised)"
+                stroke="var(--hairline-strong)"
+                stroke-width="1.25"
+            />
+            <circle cx="32" cy="60" r="4" fill="var(--accent)" />
+            <rect
+                x="132"
+                y="44"
+                width="32"
+                height="32"
+                rx="8"
+                fill="var(--bg-raised)"
+                stroke="var(--hairline-strong)"
+                stroke-width="1.25"
+            />
+            <circle cx="148" cy="60" r="4" stroke="var(--text-secondary)" stroke-width="1.5" />
+            <text
+                x="90"
+                y="84"
+                text-anchor="middle"
+                fill="var(--text-muted)"
+                font-family="var(--font-mono)"
+                font-size="10"
+            >
+                "QUIC / E2EE"
+            </text>
+            <text
+                x="90"
+                y="24"
+                text-anchor="middle"
+                fill="var(--text-muted)"
+                font-family="var(--font-mono)"
+                font-size="9"
+            >
+                "relay"
+            </text>
         </svg>
     }
 }
 
-fn icon_folder() -> impl IntoView {
-    view! {
-        <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-        >
-            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-        </svg>
-    }
-}
+const COMPOSER_MIN_HEIGHT_PX: i32 = 36;
+const COMPOSER_MAX_HEIGHT_PX: i32 = 120;
 
-fn icon_multi_send() -> impl IntoView {
-    view! {
-        <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-        >
-            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-            <circle cx="9" cy="7" r="4" />
-            <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-            <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-        </svg>
-    }
-}
-
-fn icon_send() -> impl IntoView {
-    view! {
-        <svg
-            width="18"
-            height="18"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-        >
-            <line x1="22" y1="2" x2="11" y2="13" />
-            <polygon points="22 2 15 22 11 13 2 9 22 2" />
-        </svg>
-    }
-}
-
-fn icon_dots() -> impl IntoView {
-    view! {
-        <svg
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="currentColor"
-            aria-hidden="true"
-        >
-            <circle cx="5" cy="12" r="2" />
-            <circle cx="12" cy="12" r="2" />
-            <circle cx="19" cy="12" r="2" />
-        </svg>
-    }
+fn resize_composer(el: &web_sys::HtmlTextAreaElement) {
+    let style = web_sys::HtmlElement::style(el);
+    let _ = style.set_property("height", "36px");
+    // scrollHeight excludes the 2px top+bottom border on border-box elements.
+    let needed = el.scroll_height() + 2;
+    let clamped = needed.clamp(COMPOSER_MIN_HEIGHT_PX, COMPOSER_MAX_HEIGHT_PX);
+    let _ = style.set_property("height", &format!("{clamped}px"));
+    let overflow = if needed > COMPOSER_MAX_HEIGHT_PX {
+        "auto"
+    } else {
+        "hidden"
+    };
+    let _ = style.set_property("overflow-y", overflow);
 }
 
 #[component]
@@ -151,7 +159,21 @@ pub fn ChatPane() -> impl IntoView {
     let replying_to = RwSignal::new(Option::<MessageInfo>::None);
     let open_menu_id = RwSignal::new(Option::<String>::None);
     let stream_ref = NodeRef::<leptos::html::Section>::new();
+    let direct_composer_ref = NodeRef::<leptos::html::Textarea>::new();
+    let group_composer_ref = NodeRef::<leptos::html::Textarea>::new();
     let show_scroll_bottom = RwSignal::new(false);
+
+    // Reset composer height back to single-line 36px whenever draft is cleared.
+    Effect::new(move |_| {
+        if draft.get().is_empty() {
+            if let Some(el) = direct_composer_ref.get_untracked() {
+                resize_composer(&el);
+            }
+            if let Some(el) = group_composer_ref.get_untracked() {
+                resize_composer(&el);
+            }
+        }
+    });
 
     let scroll_to_bottom = move || {
         if let Some(el) = stream_ref.get_untracked() {
@@ -311,28 +333,100 @@ pub fn ChatPane() -> impl IntoView {
                             fallback=move || {
                                 view! {
                                     <div class="welcome-pane">
-                                        <div class="welcome-card">
-                                            <h1>{move || state.locale().strings().welcome_title}</h1>
-                                            <p>{move || state.locale().strings().welcome_body}</p>
-                                            <p>{move || state.locale().strings().welcome_step_1}</p>
-                                            <p>{move || state.locale().strings().welcome_step_2}</p>
-                                            <p>{move || state.locale().strings().welcome_step_3}</p>
-                                            <div class="welcome-actions">
-                                                <button
-                                                    class="btn primary"
-                                                    type="button"
-                                                    on:click=move |_| state.active_modal.set(ActiveModal::MyTicket)
-                                                >
-                                                    {move || state.locale().strings().btn_my_ticket}
-                                                </button>
-                                                <button
-                                                    class="btn"
-                                                    type="button"
-                                                    on:click=move |_| state.active_modal.set(ActiveModal::AddContact)
-                                                >
-                                                    {move || state.locale().strings().btn_add_contact}
-                                                </button>
+                                        <div class="node-overview">
+                                            <div class="node-overview-main">
+                                                <div class="node-status-strip">
+                                                    <span class="signal-indicator">
+                                                        <span class="signal-dot ready"></span>
+                                                        <span>{move || state.locale().strings().node_status_ready}</span>
+                                                    </span>
+                                                    <span class="meta-quiet">
+                                                        {move || {
+                                                            if state.settings.get().mdns_enabled {
+                                                                state.locale().strings().node_mdns_on
+                                                            } else {
+                                                                state.locale().strings().node_mdns_off
+                                                            }
+                                                        }}
+                                                    </span>
+                                                    <span class="meta-quiet">
+                                                        {move || {
+                                                            let has_mb = state
+                                                                .settings
+                                                                .get()
+                                                                .mailbox_url
+                                                                .as_deref()
+                                                                .is_some_and(|u| !u.trim().is_empty());
+                                                            if has_mb {
+                                                                state.locale().strings().node_mailbox_on
+                                                            } else {
+                                                                state.locale().strings().node_mailbox_off
+                                                            }
+                                                        }}
+                                                    </span>
+                                                </div>
+
+                                                <h1>{move || state.locale().strings().welcome_title}</h1>
+                                                <p class="node-overview-lead">
+                                                    {move || state.locale().strings().welcome_body}
+                                                </p>
+
+                                                <ol class="node-steps">
+                                                    <li>
+                                                        <span class="step-num">"01"</span>
+                                                        <span>{move || state.locale().strings().welcome_step_1}</span>
+                                                    </li>
+                                                    <li>
+                                                        <span class="step-num">"02"</span>
+                                                        <span>{move || state.locale().strings().welcome_step_2}</span>
+                                                    </li>
+                                                    <li>
+                                                        <span class="step-num">"03"</span>
+                                                        <span>{move || state.locale().strings().welcome_step_3}</span>
+                                                    </li>
+                                                </ol>
+
+                                                <div class="welcome-actions">
+                                                    <button
+                                                        class="btn primary"
+                                                        type="button"
+                                                        on:click=move |_| state.active_modal.set(ActiveModal::MyTicket)
+                                                    >
+                                                        {move || state.locale().strings().btn_my_ticket}
+                                                    </button>
+                                                    <button
+                                                        class="btn"
+                                                        type="button"
+                                                        on:click=move |_| state.active_modal.set(ActiveModal::AddContact)
+                                                    >
+                                                        {move || state.locale().strings().btn_add_contact}
+                                                    </button>
+                                                </div>
                                             </div>
+
+                                            <aside class="node-diagram-card">
+                                                {node_link_diagram()}
+                                                <div class="node-fingerprint-meta">
+                                                    <span class="node-fingerprint-label">
+                                                        {move || {
+                                                            state
+                                                                .identity
+                                                                .get()
+                                                                .map(|id| id.display_name)
+                                                                .unwrap_or_else(|| "RustP2P".to_owned())
+                                                        }}
+                                                    </span>
+                                                    <span class="node-fingerprint-value">
+                                                        {move || {
+                                                            state
+                                                                .identity
+                                                                .get()
+                                                                .map(|id| short_hex_id(&id.peer_id).to_owned())
+                                                                .unwrap_or_default()
+                                                        }}
+                                                    </span>
+                                                </div>
+                                            </aside>
                                         </div>
                                     </div>
                                 }
@@ -341,14 +435,23 @@ pub fn ChatPane() -> impl IntoView {
                             {move || {
                                 let group = selected_group_info.get()?;
                                 let member_count = group.members.len();
+                                let initials = peer_initials(&group.name);
                                 Some(view! {
                                     <header class="chat-header">
                                         <div class="chat-header-title">
-                                            <strong>{group.name}</strong>
-                                            <span class="badge">
-                                                {member_count} " " {move || state.locale().strings().group_members_suffix}
-                                            </span>
-                                            <span class="badge verified">"E2EE"</span>
+                                            <div class="avatar group">{initials}</div>
+                                            <div class="chat-header-info">
+                                                <span class="chat-header-name">{group.name}</span>
+                                                <div class="chat-header-sub">
+                                                    <span class="meta-quiet">
+                                                        {member_count} " " {move || state.locale().strings().group_members_suffix}
+                                                    </span>
+                                                    <span class="meta-verified">
+                                                        {icon_shield_check()}
+                                                        <span>"E2EE"</span>
+                                                    </span>
+                                                </div>
+                                            </div>
                                         </div>
                                     </header>
                                 })
@@ -364,7 +467,7 @@ pub fn ChatPane() -> impl IntoView {
                                     when=move || !state.group_messages.get().is_empty()
                                     fallback=move || {
                                         view! {
-                                            <p class="hint-text" style="text-align: center; margin-top: 24px;">
+                                            <p class="stream-empty">
                                                 {move || state.locale().strings().no_messages_yet}
                                             </p>
                                         }
@@ -448,7 +551,7 @@ pub fn ChatPane() -> impl IntoView {
                                                                         });
                                                                     }
                                                                 >
-                                                                    {icon_dots()}
+                                                                    {icon_more_horizontal()}
                                                                 </button>
                                                                 <Show when=move || open_menu_id.get().as_deref() == Some(msg_id_for_open.as_str())>
                                                                     <div
@@ -481,20 +584,17 @@ pub fn ChatPane() -> impl IntoView {
 
                                 <Show when=move || show_scroll_bottom.get()>
                                     <button
-                                        class="btn small primary scroll-bottom-btn"
+                                        class="btn small scroll-bottom-btn"
                                         type="button"
                                         on:click=move |_| scroll_to_bottom()
                                     >
-                                        {move || state.locale().strings().btn_scroll_bottom}
+                                        {icon_chevron_down()}
+                                        <span>{move || state.locale().strings().btn_scroll_bottom}</span>
                                     </button>
                                 </Show>
                             </section>
 
                             <TransferTray />
-
-                            <div class="hint-text" style="padding: 4px 16px; background: var(--bg-sidebar);">
-                                {move || state.locale().strings().drop_zone_hint}
-                            </div>
 
                             <form
                                 class="composer"
@@ -503,29 +603,38 @@ pub fn ChatPane() -> impl IntoView {
                                     send_current_draft();
                                 }
                             >
-                                <button
-                                    class="icon-btn tooltip-left"
-                                    type="button"
-                                    aria-label=move || state.locale().strings().btn_attach_file
-                                    data-tooltip=move || state.locale().strings().btn_attach_file
-                                    on:click=on_attach_file
-                                >
-                                    {icon_paperclip()}
-                                </button>
-                                <button
-                                    class="icon-btn"
-                                    type="button"
-                                    aria-label=move || state.locale().strings().btn_attach_folder
-                                    data-tooltip=move || state.locale().strings().btn_attach_folder
-                                    on:click=on_attach_folder
-                                >
-                                    {icon_folder()}
-                                </button>
+                                <div class="composer-tools">
+                                    <button
+                                        class="icon-btn subtle-border tooltip-left"
+                                        type="button"
+                                        aria-label=move || state.locale().strings().btn_attach_file
+                                        data-tooltip=move || state.locale().strings().btn_attach_file
+                                        on:click=on_attach_file
+                                    >
+                                        {icon_paperclip()}
+                                    </button>
+                                    <button
+                                        class="icon-btn subtle-border"
+                                        type="button"
+                                        aria-label=move || state.locale().strings().btn_attach_folder
+                                        data-tooltip=move || state.locale().strings().btn_attach_folder
+                                        on:click=on_attach_folder
+                                    >
+                                        {icon_folder()}
+                                    </button>
+                                </div>
                                 <textarea
+                                    rows="1"
+                                    node_ref=group_composer_ref
                                     aria-label="Group message input"
                                     placeholder=move || state.locale().strings().message_placeholder
                                     prop:value=move || draft.get()
-                                    on:input=move |ev| draft.set(event_target_value(&ev))
+                                    on:input=move |ev| {
+                                        draft.set(event_target_value(&ev));
+                                        if let Some(el) = group_composer_ref.get_untracked() {
+                                            resize_composer(&el);
+                                        }
+                                    }
                                     on:keydown=on_keydown
                                 ></textarea>
                                 <button
@@ -547,6 +656,7 @@ pub fn ChatPane() -> impl IntoView {
                     let peer_name_sn = contact.display_name.clone();
                     let peer_id_rm = contact.peer_id.clone();
                     let peer_id_aa = contact.peer_id.clone();
+                    let initials = peer_initials(&contact.display_name);
                     let auto_accept = contact.auto_accept_files;
                     let status = contact.status;
                     let trust = contact.trust;
@@ -554,16 +664,37 @@ pub fn ChatPane() -> impl IntoView {
                     Some(view! {
                         <header class="chat-header">
                             <div class="chat-header-title">
-                                <strong>{contact.display_name}</strong>
-                                <span class="badge">
-                                    {move || state.locale().peer_status_label(status)}
-                                </span>
-                                <span class="badge">
-                                    {move || state.locale().trust_label(trust)}
-                                </span>
+                                <div class="avatar">{initials}</div>
+                                <div class="chat-header-info">
+                                    <span class="chat-header-name">{contact.display_name}</span>
+                                    <div class="chat-header-sub">
+                                        <span class="signal-indicator">
+                                            <span class=signal_dot_class(status)></span>
+                                            <span>{move || state.locale().peer_status_label(status)}</span>
+                                        </span>
+                                        {move || {
+                                            if trust == TrustLevel::Verified {
+                                                view! {
+                                                    <span class="meta-verified">
+                                                        {icon_shield_check()}
+                                                        <span>{state.locale().trust_label(trust)}</span>
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            } else {
+                                                view! {
+                                                    <span class="meta-quiet">
+                                                        {state.locale().trust_label(trust)}
+                                                    </span>
+                                                }
+                                                .into_any()
+                                            }
+                                        }}
+                                    </div>
+                                </div>
                             </div>
                             <div class="chat-header-actions">
-                                <label class="checkbox-row" style="margin: 0; font-size: 12px;">
+                                <label class="toggle-chip">
                                     <input
                                         type="checkbox"
                                         prop:checked=auto_accept
@@ -600,7 +731,8 @@ pub fn ChatPane() -> impl IntoView {
                                         });
                                     }
                                 >
-                                    {move || state.locale().strings().btn_verify_security}
+                                    {icon_shield_check()}
+                                    <span>{move || state.locale().strings().btn_verify_security}</span>
                                 </button>
                                 <button
                                     class="btn small danger"
@@ -626,7 +758,8 @@ pub fn ChatPane() -> impl IntoView {
 
                         <Show when=move || status == PeerStatus::Offline>
                             <div class="offline-banner" role="status">
-                                {move || state.locale().strings().offline_banner}
+                                <span class="signal-dot offline"></span>
+                                <span>{move || state.locale().strings().offline_banner}</span>
                             </div>
                         </Show>
                     })
@@ -653,7 +786,7 @@ pub fn ChatPane() -> impl IntoView {
                         when=move || !state.messages.get().is_empty()
                         fallback=move || {
                             view! {
-                                <p class="hint-text" style="text-align: center; margin-top: 24px;">
+                                <p class="stream-empty">
                                     {move || state.locale().strings().no_messages_yet}
                                 </p>
                             }
@@ -740,7 +873,7 @@ pub fn ChatPane() -> impl IntoView {
                                                             });
                                                         }
                                                     >
-                                                        {icon_dots()}
+                                                        {icon_more_horizontal()}
                                                     </button>
                                                     <Show when=move || open_menu_id.get().as_deref() == Some(msg_id_for_open.as_str())>
                                                         <div
@@ -816,11 +949,12 @@ pub fn ChatPane() -> impl IntoView {
 
                     <Show when=move || show_scroll_bottom.get()>
                         <button
-                            class="btn small primary scroll-bottom-btn"
+                            class="btn small scroll-bottom-btn"
                             type="button"
                             on:click=move |_| scroll_to_bottom()
                         >
-                            {move || state.locale().strings().btn_scroll_bottom}
+                            {icon_chevron_down()}
+                            <span>{move || state.locale().strings().btn_scroll_bottom}</span>
                         </button>
                     </Show>
                 </section>
@@ -832,24 +966,24 @@ pub fn ChatPane() -> impl IntoView {
                     let snippet: String = rep.body.chars().take(80).collect();
                     Some(view! {
                         <div class="reply-preview-bar">
-                            <span>
-                                <strong>{move || state.locale().strings().replying_to_prefix}</strong>
-                                " " {snippet}
+                            <span class="reply-preview-text">
+                                <span class="reply-preview-label">
+                                    {move || state.locale().strings().replying_to_prefix}
+                                </span>
+                                " · "
+                                {snippet}
                             </span>
                             <button
-                                class="btn small"
+                                class="icon-btn"
                                 type="button"
+                                aria-label=move || state.locale().strings().btn_close
                                 on:click=move |_| replying_to.set(None)
                             >
-                                "×"
+                                {icon_x()}
                             </button>
                         </div>
                     })
                 }}
-
-                <div class="hint-text" style="padding: 4px 16px; background: var(--bg-sidebar);">
-                    {move || state.locale().strings().drop_zone_hint}
-                </div>
 
                 <form
                     class="composer"
@@ -858,38 +992,47 @@ pub fn ChatPane() -> impl IntoView {
                         send_current_draft();
                     }
                 >
-                    <button
-                        class="icon-btn tooltip-left"
-                        type="button"
-                        aria-label=move || state.locale().strings().btn_attach_file
-                        data-tooltip=move || state.locale().strings().btn_attach_file
-                        on:click=on_attach_file
-                    >
-                        {icon_paperclip()}
-                    </button>
-                    <button
-                        class="icon-btn"
-                        type="button"
-                        aria-label=move || state.locale().strings().btn_attach_folder
-                        data-tooltip=move || state.locale().strings().btn_attach_folder
-                        on:click=on_attach_folder
-                    >
-                        {icon_folder()}
-                    </button>
-                    <button
-                        class="icon-btn"
-                        type="button"
-                        aria-label=move || state.locale().strings().btn_send_multi
-                        data-tooltip=move || state.locale().strings().btn_send_multi
-                        on:click=move |_| state.active_modal.set(ActiveModal::MultiSend)
-                    >
-                        {icon_multi_send()}
-                    </button>
+                    <div class="composer-tools">
+                        <button
+                            class="icon-btn subtle-border tooltip-left"
+                            type="button"
+                            aria-label=move || state.locale().strings().btn_attach_file
+                            data-tooltip=move || state.locale().strings().btn_attach_file
+                            on:click=on_attach_file
+                        >
+                            {icon_paperclip()}
+                        </button>
+                        <button
+                            class="icon-btn subtle-border"
+                            type="button"
+                            aria-label=move || state.locale().strings().btn_attach_folder
+                            data-tooltip=move || state.locale().strings().btn_attach_folder
+                            on:click=on_attach_folder
+                        >
+                            {icon_folder()}
+                        </button>
+                        <button
+                            class="icon-btn subtle-border"
+                            type="button"
+                            aria-label=move || state.locale().strings().btn_send_multi
+                            data-tooltip=move || state.locale().strings().btn_send_multi
+                            on:click=move |_| state.active_modal.set(ActiveModal::MultiSend)
+                        >
+                            {icon_users()}
+                        </button>
+                    </div>
                     <textarea
+                        rows="1"
+                        node_ref=direct_composer_ref
                         aria-label="Message input"
                         placeholder=move || state.locale().strings().message_placeholder
                         prop:value=move || draft.get()
-                        on:input=move |ev| draft.set(event_target_value(&ev))
+                        on:input=move |ev| {
+                            draft.set(event_target_value(&ev));
+                            if let Some(el) = direct_composer_ref.get_untracked() {
+                                resize_composer(&el);
+                            }
+                        }
                         on:keydown=on_keydown
                     ></textarea>
                     <button

@@ -9,6 +9,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::components::chat::ChatPane;
+use crate::components::icons::{icon_upload, icon_x};
 use crate::components::modals::Modals;
 use crate::components::sidebar::Sidebar;
 use crate::state::{ActiveModal, AppUiState};
@@ -80,7 +81,10 @@ pub fn App() -> impl IntoView {
         <Show when=move || state.is_dragging_files.get()>
             <div class="drop-overlay" role="status">
                 <div class="drop-overlay-card">
-                    <strong>{move || state.locale().strings().drop_overlay_title}</strong>
+                    {icon_upload()}
+                    <div class="drop-overlay-title">
+                        {move || state.locale().strings().drop_overlay_title}
+                    </div>
                     <p class="hint-text">{move || state.locale().strings().drop_overlay_sub}</p>
                 </div>
             </div>
@@ -92,11 +96,12 @@ pub fn App() -> impl IntoView {
                 <div class="toast" role="alert">
                     <span>{msg}</span>
                     <button
-                        class="btn small"
+                        class="icon-btn"
                         type="button"
+                        aria-label=move || state.locale().strings().btn_close
                         on:click=move |_| state.toast_error.set(None)
                     >
-                        "×"
+                        {icon_x()}
                     </button>
                 </div>
             })
