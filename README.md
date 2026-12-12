@@ -1,6 +1,6 @@
 # RustP2P v2 — Ứng dụng Desktop P2P Nhắn tin & Truyền tệp lớn
 
-> Ứng dụng desktop ngang hàng (P2P) xây dựng 100% bằng **Rust** (không viết JavaScript/TypeScript thủ công): `p2p-core` (`iroh` QUIC + SQLCipher) · `src-tauri` (Tauri v2) · `src-ui` (Leptos 0.8 CSR → WebAssembly).
+> Ứng dụng desktop ngang hàng (P2P) xây dựng 100% bằng **Rust** (không viết JavaScript/TypeScript thủ công): `p2p-core` (`iroh` QUIC + SQLCipher) · `mailbox-server` (Untrusted E2EE HTTP Mailbox + SQLite) · `src-tauri` (Tauri v2) · `src-ui` (Leptos 0.8 CSR → WebAssembly).
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **Nhắn tin 1-1 offline-first:** Lưu hàng đợi gửi (outbox) bền vững trong SQLCipher trước khi gửi; đồng hồ logic lai (HLC) có kẹp độ lệch chống giả mạo thời gian; xác nhận `Delivered` / `Read`; chống trùng idempotent; tự gửi lại khi đối tác trực tuyến.
 - **Truyền tệp dung lượng lớn Zero-OOM, thư mục & đa người nhận:** Đọc/ghi luồng 64 KiB (không nạp tệp vào RAM kể cả phía UI/WASM); băm SHA-256 theo block 1 MiB + toàn tệp; tạm dừng/tiếp tục (resume) ở mức block; tệp `.part` + đổi tên nguyên tử; làm sạch tên tệp & đường dẫn tương đối chống path traversal; **truyền cả thư mục** (bỏ qua symlink), **gửi tệp tới nhiều người** (băm 1 lần qua cache, gom theo `batch_id`), và **giới hạn băng thông gửi/nhận tùy chỉnh** trong Cài đặt (Token Bucket hot-reload).
-- **Chat nhóm E2EE & Đồng bộ đa thiết bị:** Tách `AccountId` (khóa Ed25519 gốc) khỏi `DeviceId` (`EndpointId`), lưu bền vững khóa tài khoản & X25519 trong OS keyring; ký/xác minh `DeviceCertificate` & thu hồi thiết bị (`DeviceRevocation`); E2EE tầng ứng dụng bằng **Double Ratchet (X25519 + XChaCha20-Poly1305) + Sender Keys (HMAC-SHA256 + Ed25519)** kèm trừu tượng hóa nút trung gian không tin cậy (`UntrustedMailbox`) để chat nhóm offline-first và đồng bộ lịch sử/trạng thái đọc idempotent giữa các thiết bị liên kết.
+- **Chat nhóm E2EE & Đồng bộ đa thiết bị:** Tách `AccountId` (khóa Ed25519 gốc) khỏi `DeviceId` (`EndpointId`), lưu bền vững khóa tài khoản & X25519 trong OS keyring; ký/xác minh `DeviceCertificate` & thu hồi thiết bị (`DeviceRevocation`); E2EE tầng ứng dụng bằng **Double Ratchet (X25519 + XChaCha20-Poly1305) + Sender Keys (HMAC-SHA256 + Ed25519)**; hỗ trợ chuyển tiếp tin nhóm trong mô hình hình sao (`A↔B`, `A↔C`) và tích hợp sẵn **Untrusted HTTP Mailbox Server** (`crates/mailbox-server` + `HttpMailbox`) để chat nhóm offline-first & đồng bộ đa thiết bị ngay cả khi người gửi/người nhận tắt máy lệch pha (server chỉ lưu gói tin mã hóa, không đọc được nội dung hay tên nhóm).
 - **Cập nhật tự động & Ký mã ứng dụng:** Tích hợp `tauri-plugin-updater` + `tauri-plugin-process` với xác minh chữ ký Minisign, tự động chặn khởi động lại khi đang có phiên truyền tệp hoạt động, và workflow CI phát hành đa nền tảng ([.github/workflows/release.yml](.github/workflows/release.yml)).
 - **Mạng LAN & Internet:** Một kết nối QUIC duy nhất mỗi cặp peer (`/rustp2p/1`) qua `iroh = 1.6.0` (hole punching + relay dự phòng + tìm thiết bị trong LAN bằng mDNS); ưu tiên stream Control cao hơn stream File để tin nhắn không bị nghẽn khi đang truyền tệp.
 - **Bảo mật & Quyền riêng tư:**
@@ -59,22 +59,48 @@ cargo tauri dev
 ```
 *(Trên Windows MinGW khi repo nằm trong thư mục có dấu cách, đặt `CARGO_TARGET_DIR` sang đường dẫn không dấu cách trước khi chạy, ví dụ `$env:CARGO_TARGET_DIR='C:\Users\Grey\DOWNLO~1\SCHEDU~1\target'`.)*
 
-### 3.3 Chạy 2 instance độc lập trên cùng 1 máy (demo Pairing → Chat → Truyền tệp → Safety Number)
-Dùng biến môi trường `RUSTP2P_PROFILE` để tách riêng thư mục dữ liệu và keyring cho mỗi instance:
+### 3.3 Chạy nhiều instance độc lập trên cùng 1 máy (Alice / Bob / Charlie)
+Dùng biến môi trường `RUSTP2P_PROFILE` để tách riêng thư mục dữ liệu và OS keyring cho mỗi instance.
+
+> **Lưu ý trên Windows:** Không nên chạy nhiều lệnh `cargo tauri dev` cùng lúc trên chung một `CARGO_TARGET_DIR` (sẽ gặp lỗi khóa file `os error 32`). Thay vào đó, hãy **build 1 lần duy nhất** bằng `cargo build -p rustp2p-desktop` (đã bật sẵn `custom-protocol` để nhúng trực tiếp giao diện `src-ui/dist` cục bộ), rồi chạy trực tiếp file `.exe` ở nhiều cửa sổ PowerShell:
 
 ```powershell
+# 1. Tắt các tiến trình cũ (kể cả đang ẩn dưới System Tray) & build 1 lần
+Stop-Process -Name rustp2p-desktop -Force -ErrorAction SilentlyContinue
+$env:OPENSSL_NO_VENDOR='1'; $env:OPENSSL_DIR='C:\Strawberry\c'; $env:OPENSSL_STATIC='1'
+$env:CARGO_TARGET_DIR='C:\Users\Grey\DOWNLO~1\SCHEDU~1\target'
+cd src-ui; trunk build; cd ..
+cargo build -p rustp2p-desktop
+
+# 2. Mở 3 cửa sổ PowerShell chạy song song
 # Cửa sổ 1 (Alice)
-$env:RUSTP2P_PROFILE='alice'
-cargo tauri dev
+$env:RUSTP2P_PROFILE='alice'; & 'C:\Users\Grey\DOWNLO~1\SCHEDU~1\target\debug\rustp2p-desktop.exe'
 
 # Cửa sổ 2 (Bob)
-$env:RUSTP2P_PROFILE='bob'
-cargo tauri dev
+$env:RUSTP2P_PROFILE='bob'; & 'C:\Users\Grey\DOWNLO~1\SCHEDU~1\target\debug\rustp2p-desktop.exe'
+
+# Cửa sổ 3 (Charlie)
+$env:RUSTP2P_PROFILE='charlie'; & 'C:\Users\Grey\DOWNLO~1\SCHEDU~1\target\debug\rustp2p-desktop.exe'
 ```
 
-### 3.4 Đóng gói phát hành (`cargo tauri build`)
+### 3.4 Chạy Untrusted E2EE Mailbox Server (chat nhóm offline-first)
+Nếu muốn các thành viên nhóm vẫn nhận được lời mời nhóm và tin nhắn kể cả khi người gửi đã tắt máy trước khi người nhận bật máy, bạn có thể chạy thêm máy chủ Mailbox trung gian mù (`crates/mailbox-server`, chỉ lưu ciphertext E2EE và `DeviceCertificate` công khai trong SQLite):
+
+```powershell
+# 1. Build & chạy Mailbox Server (mặc định lắng nghe tại http://127.0.0.1:8787, lưu DB tại mailbox.db)
+$env:CARGO_TARGET_DIR='C:\Users\Grey\DOWNLO~1\SCHEDU~1\target'
+cargo build -p mailbox-server
+& 'C:\Users\Grey\DOWNLO~1\SCHEDU~1\target\debug\rustp2p-mailbox.exe'
+```
+*(Có thể tùy chỉnh bằng `$env:MAILBOX_BIND='0.0.0.0:8787'` và `$env:MAILBOX_DB='mailbox.db'`.)*
+
+Sau đó kết nối các cửa sổ ứng dụng tới Mailbox Server bằng **1 trong 2 cách**:
+- **Cách 1 (Trong giao diện):** Mở **Cài đặt** → nhập `http://127.0.0.1:8787` vào ô **Địa chỉ Mailbox Server** → bấm **Lưu** (áp dụng ngay, tự đồng bộ mỗi 3 giây).
+- **Cách 2 (Biến môi trường):** Đặt `$env:RUSTP2P_MAILBOX_URL='http://127.0.0.1:8787'` trước khi chạy `rustp2p-desktop.exe`.
+
+### 3.5 Đóng gói phát hành (`cargo tauri build`)
 ```bash
-cd src-ui && trunk build && cd ..
+cd src-ui && trunk build --release && cd ..
 cargo tauri build
 ```
 
@@ -112,5 +138,5 @@ cargo test --workspace
 
 - [x] **Giai đoạn 9:** Truyền cả thư mục, gửi tệp tới nhiều người (fan-out băm 1 lần), và giới hạn băng thông gửi/nhận tùy chỉnh trong UI.
 - [x] **Giai đoạn 10:** Cập nhật tự động (`tauri-plugin-updater` + `tauri-plugin-process`) kèm bảo vệ phiên truyền tệp và workflow ký mã/phát hành `.github/workflows/release.yml`.
-- [x] **Giai đoạn 11:** Tách `AccountId`/`DeviceId` lưu bền vững trong keyring, E2EE tầng ứng dụng (Double Ratchet + Sender Keys), chat nhóm offline-first, đồng bộ đa thiết bị và UI quản lý nhóm/thiết bị liên kết.
-- [ ] **Trước khi phát hành chính thức:** Điền `plugins.updater.pubkey` thật (`cargo tauri signer generate`), cấu hình GitHub Secrets ký mã, và (tùy chọn) triển khai adapter `HttpMailbox` nối tới máy chủ mailbox nếu cần đồng bộ offline qua Internet.
+- [x] **Giai đoạn 11 & Untrusted Mailbox Server:** Tách `AccountId`/`DeviceId` lưu bền vững trong keyring, E2EE tầng ứng dụng (Double Ratchet + Sender Keys), chat nhóm offline-first (tự kết nối lại qua discovery, chuyển tiếp topo hình sao), đồng bộ đa thiết bị, UI quản lý nhóm/thiết bị liên kết, và **Untrusted HTTP Mailbox Server** (`crates/mailbox-server` + `HttpMailbox` + cấu hình `mailbox_url` trong Cài đặt).
+- [ ] **Trước khi phát hành chính thức:** Điền `plugins.updater.pubkey` thật (`cargo tauri signer generate`) và cấu hình GitHub Secrets ký mã cho workflow `.github/workflows/release.yml`.
