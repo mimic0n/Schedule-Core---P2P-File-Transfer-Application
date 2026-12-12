@@ -78,6 +78,54 @@ pub fn short_hex_id(hex: &str) -> &str {
     }
 }
 
+/// Formats a Unix millisecond timestamp as `HH:MM` (local timezone on `wasm32`, UTC on native).
+#[must_use]
+pub fn format_time_hhmm(unix_ms: u64) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(unix_ms as f64));
+        format!("{:02}:{:02}", date.get_hours(), date.get_minutes())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let secs = unix_ms / 1000;
+        let hours = (secs / 3600) % 24;
+        let mins = (secs / 60) % 60;
+        format!("{hours:02}:{mins:02}")
+    }
+}
+
+/// Formats a Unix millisecond timestamp as `YYYY-MM-DD` for chat day separators.
+#[must_use]
+pub fn format_day_label(unix_ms: u64) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(unix_ms as f64));
+        format!(
+            "{:04}-{:02}-{:02}",
+            date.get_full_year(),
+            date.get_month() + 1,
+            date.get_date()
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let days = (unix_ms / 86_400_000) as i64;
+        // Howard Hinnant's civil-from-days algorithm (UTC).
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = y + i64::from(m <= 2);
+        format!("{year:04}-{m:02}-{d:02}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +156,7 @@ mod tests {
         assert_eq!(peer_initials("Bob"), "B");
         assert_eq!(peer_initials("   "), "?");
         assert_eq!(short_hex_id("deadbeef12345678"), "deadbeef");
+        assert_eq!(format_time_hhmm(0), "00:00");
+        assert_eq!(format_day_label(0), "1970-01-01");
     }
 }

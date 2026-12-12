@@ -13,7 +13,8 @@ use shared::ui_types::{
     PeerStatus, PeerStatusChangedEvent, TransferInfo, TransferProgress, TransferState,
     TransferStateChangedEvent, UiError, event_names,
 };
-use tauri::{AppHandle, Emitter, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
 
 /// Minimum interval between emitted `transfer_progress` events per transfer (10 Hz max, SPEC §8.7).
@@ -279,9 +280,29 @@ pub fn spawn_node_event_bridge<R: Runtime>(
                     }
                 }
                 NodeEvent::MessageReceived(rec) => {
+                    let from_me = rec.from_me;
+                    let sender_peer = rec.peer_id;
                     let payload = message_record_to_info(rec);
                     if let Err(err) = app.emit(event_names::MESSAGE_RECEIVED, payload) {
                         tracing::warn!(error = %err, "failed to emit message_received");
+                    }
+                    if !from_me {
+                        let sender_name = state
+                            .node()
+                            .store()
+                            .get_contact(sender_peer)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|c| c.display_name)
+                            .unwrap_or_else(|| to_hex(&sender_peer[..4]));
+                        maybe_notify_background(
+                            &app,
+                            &state,
+                            "RustP2P",
+                            &format!("New message from {sender_name}"),
+                        )
+                        .await;
                     }
                 }
                 NodeEvent::MessageStatusChanged {
@@ -299,10 +320,18 @@ pub fn spawn_node_event_bridge<R: Runtime>(
                     }
                 }
                 NodeEvent::TransferOfferReceived(rec) => {
+                    let file_name = rec.file_name.clone();
                     let payload = transfer_record_to_info(rec, None);
                     if let Err(err) = app.emit(event_names::TRANSFER_OFFER_RECEIVED, payload) {
                         tracing::warn!(error = %err, "failed to emit transfer_offer_received");
                     }
+                    maybe_notify_background(
+                        &app,
+                        &state,
+                        "RustP2P",
+                        &format!("Incoming file: {file_name}"),
+                    )
+                    .await;
                 }
                 NodeEvent::TransferStateChanged {
                     transfer_id,
@@ -338,9 +367,14 @@ pub fn spawn_node_event_bridge<R: Runtime>(
                     }
                 }
                 NodeEvent::GroupMessageReceived(rec) => {
+                    let from_me = rec.from_me;
                     let payload = group_message_record_to_info(rec);
                     if let Err(err) = app.emit(event_names::GROUP_MESSAGE_RECEIVED, payload) {
                         tracing::warn!(error = %err, "failed to emit group_message_received");
+                    }
+                    if !from_me {
+                        maybe_notify_background(&app, &state, "RustP2P", "New E2EE group message")
+                            .await;
                     }
                 }
                 NodeEvent::GroupUpdated(rec) => {
@@ -360,6 +394,34 @@ pub fn spawn_node_event_bridge<R: Runtime>(
             }
         }
     });
+}
+
+async fn maybe_notify_background<R: Runtime>(
+    app: &AppHandle<R>,
+    state: &crate::state::AppState,
+    title: &str,
+    body: &str,
+) {
+    let is_foreground = app
+        .get_webview_window("main")
+        .map(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false))
+        .unwrap_or(false);
+    if is_foreground {
+        return;
+    }
+    let enabled = state
+        .node()
+        .store()
+        .load_settings()
+        .await
+        .map(|s| s.notifications_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    if let Err(err) = app.notification().builder().title(title).body(body).show() {
+        tracing::debug!(error = %err, "failed to display OS notification");
+    }
 }
 
 #[cfg(test)]

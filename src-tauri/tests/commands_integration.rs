@@ -346,6 +346,7 @@ fn tauri_config_and_capabilities_enforce_strict_security_policy() {
     let perm_strs: Vec<&str> = perms.iter().filter_map(|v| v.as_str()).collect();
     assert!(perm_strs.contains(&"core:default"));
     assert!(perm_strs.contains(&"dialog:allow-open"));
+    assert!(perm_strs.contains(&"notification:default"));
     assert!(perm_strs.contains(&"updater:default"));
     assert!(perm_strs.contains(&"process:allow-restart"));
     assert!(

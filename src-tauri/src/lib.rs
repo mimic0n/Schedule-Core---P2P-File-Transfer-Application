@@ -17,6 +17,7 @@ use crate::state::{AppState, init_node_for_app_dir, resolve_profile_paths};
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
@@ -73,6 +74,7 @@ pub fn run() {
             commands::remove_contact,
             commands::get_safety_number,
             commands::set_contact_trust,
+            commands::set_contact_auto_accept,
             commands::send_message,
             commands::list_messages,
             commands::mark_read,
@@ -89,6 +91,7 @@ pub fn run() {
             commands::get_settings,
             commands::update_settings,
             commands::open_transfer_folder,
+            commands::open_transfer_file,
             commands::export_diagnostic_logs,
             commands::check_update,
             commands::install_update,

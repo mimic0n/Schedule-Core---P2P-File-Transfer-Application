@@ -317,3 +317,196 @@ async fn account_and_device_x25519_keys_persist_across_node_restarts() {
     );
     node2.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_p2p_three_member_group_create_and_chat_without_mailbox() {
+    use std::time::Duration;
+
+    use p2p_core::NodeEvent;
+    use p2p_core::net::session::SessionState;
+    use shared::ui_types::TicketOptions;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    async fn pair_live(a: &mut TestNode, b: &mut TestNode) {
+        let a_id = a.node.peer_id();
+        let b_id = b.node.peer_id();
+        let ticket = a
+            .node
+            .create_ticket(TicketOptions {
+                include_direct_addrs: true,
+                expires_in_hours: 1,
+            })
+            .await
+            .expect("create ticket");
+
+        let b_node = b.node.clone();
+        let t = ticket.ticket.clone();
+        let pair_task = tokio::spawn(async move { b_node.add_contact_from_ticket(&t).await });
+
+        let req = a
+            .wait_event(TIMEOUT, |ev| match ev {
+                NodeEvent::PairingRequest(info) => Some(info),
+                _ => None,
+            })
+            .await
+            .expect("pairing request");
+        a.node
+            .respond_pairing(&req.request_id, true)
+            .await
+            .expect("accept pairing");
+        pair_task.await.expect("pair join").expect("pair succeeded");
+
+        a.wait_event(TIMEOUT, |ev| match ev {
+            NodeEvent::PeerStatusChanged {
+                peer_id,
+                state: SessionState::Ready,
+                ..
+            } if peer_id == b_id => Some(()),
+            _ => None,
+        })
+        .await
+        .expect("a ready");
+        b.wait_event(TIMEOUT, |ev| match ev {
+            NodeEvent::PeerStatusChanged {
+                peer_id,
+                state: SessionState::Ready,
+                ..
+            } if peer_id == a_id => Some(()),
+            _ => None,
+        })
+        .await
+        .expect("b ready");
+    }
+
+    let mut alice = TestNode::spawn("Alice").await.expect("alice");
+    let mut bob = TestNode::spawn("Bob").await.expect("bob");
+    let mut charlie = TestNode::spawn("Charlie").await.expect("charlie");
+
+    // Star topology: Alice <-> Bob and Alice <-> Charlie (Bob & Charlie are NOT directly paired).
+    pair_live(&mut alice, &mut bob).await;
+    pair_live(&mut alice, &mut charlie).await;
+
+    // Create group immediately (without waiting manually for DeviceCert exchange).
+    let group = alice
+        .node
+        .create_group(
+            "Team 3".to_owned(),
+            vec![bob.node.peer_id(), charlie.node.peer_id()],
+        )
+        .await
+        .expect("alice create group");
+
+    // Both Bob and Charlie must receive GroupUpdated and persist the group.
+    bob.wait_event(TIMEOUT, |ev| match ev {
+        NodeEvent::GroupUpdated(g) if g.group_id == group.group_id => Some(g),
+        _ => None,
+    })
+    .await
+    .expect("bob receives group invite");
+
+    charlie
+        .wait_event(TIMEOUT, |ev| match ev {
+            NodeEvent::GroupUpdated(g) if g.group_id == group.group_id => Some(g),
+            _ => None,
+        })
+        .await
+        .expect("charlie receives group invite");
+
+    // 1. Alice sends -> Bob and Charlie both receive.
+    alice
+        .node
+        .send_group_message(group.group_id, "Hi from Alice".to_owned())
+        .await
+        .expect("alice send");
+    bob.wait_event(TIMEOUT, |ev| match ev {
+        NodeEvent::GroupMessageReceived(m)
+            if m.group_id == group.group_id && m.body == "Hi from Alice" =>
+        {
+            Some(m)
+        }
+        _ => None,
+    })
+    .await
+    .expect("bob receives alice msg");
+    charlie
+        .wait_event(TIMEOUT, |ev| match ev {
+            NodeEvent::GroupMessageReceived(m)
+                if m.group_id == group.group_id && m.body == "Hi from Alice" =>
+            {
+                Some(m)
+            }
+            _ => None,
+        })
+        .await
+        .expect("charlie receives alice msg");
+
+    // 2. Bob sends -> Alice AND Charlie (via Alice relay) both receive!
+    bob.node
+        .send_group_message(group.group_id, "Hi from Bob".to_owned())
+        .await
+        .expect("bob send");
+    alice
+        .wait_event(TIMEOUT, |ev| match ev {
+            NodeEvent::GroupMessageReceived(m)
+                if m.group_id == group.group_id && m.body == "Hi from Bob" =>
+            {
+                Some(m)
+            }
+            _ => None,
+        })
+        .await
+        .expect("alice receives bob msg");
+    charlie
+        .wait_event(TIMEOUT, |ev| match ev {
+            NodeEvent::GroupMessageReceived(m)
+                if m.group_id == group.group_id && m.body == "Hi from Bob" =>
+            {
+                Some(m)
+            }
+            _ => None,
+        })
+        .await
+        .expect("charlie receives bob msg");
+
+    // 3. Charlie sends -> Alice AND Bob (via Alice relay) both receive!
+    charlie
+        .node
+        .send_group_message(group.group_id, "Hi from Charlie".to_owned())
+        .await
+        .expect("charlie send");
+    alice
+        .wait_event(TIMEOUT, |ev| match ev {
+            NodeEvent::GroupMessageReceived(m)
+                if m.group_id == group.group_id && m.body == "Hi from Charlie" =>
+            {
+                Some(m)
+            }
+            _ => None,
+        })
+        .await
+        .expect("alice receives charlie msg");
+    bob.wait_event(TIMEOUT, |ev| match ev {
+        NodeEvent::GroupMessageReceived(m)
+            if m.group_id == group.group_id && m.body == "Hi from Charlie" =>
+        {
+            Some(m)
+        }
+        _ => None,
+    })
+    .await
+    .expect("bob receives charlie msg");
+
+    for (name, n) in [("Alice", &alice), ("Bob", &bob), ("Charlie", &charlie)] {
+        let msgs = n
+            .node
+            .list_group_messages(group.group_id, 50)
+            .await
+            .expect("list group msgs");
+        assert_eq!(msgs.len(), 3, "{name} should have all 3 group messages");
+    }
+
+    alice.node.shutdown().await;
+    bob.node.shutdown().await;
+    charlie.node.shutdown().await;
+}

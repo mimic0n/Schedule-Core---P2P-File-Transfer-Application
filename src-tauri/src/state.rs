@@ -213,6 +213,27 @@ pub async fn init_node_for_app_dir(
     )
     .await?;
 
+    // Attach HTTP Untrusted Mailbox Server if configured via env var or persisted Settings.
+    let effective_mailbox_url = std::env::var("RUSTP2P_MAILBOX_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            settings
+                .mailbox_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    if let Some(ref url) = effective_mailbox_url {
+        if let Err(err) = node.configure_mailbox_url(Some(url)).await {
+            tracing::warn!(url = %url, error = %err, "failed to configure HTTP mailbox");
+        } else {
+            tracing::info!(url = %url, "attached HTTP untrusted mailbox");
+        }
+    }
+
     Ok((node, rx, minimize_to_tray))
 }
 

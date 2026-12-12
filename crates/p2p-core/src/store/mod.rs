@@ -321,6 +321,22 @@ impl Store {
         .await
     }
 
+    /// Updates the per-contact `auto_accept_files` preference (QoL pack).
+    pub async fn set_contact_auto_accept(
+        &self,
+        peer_id: PeerId,
+        enabled: bool,
+    ) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "UPDATE contacts SET auto_accept_files = ?1 WHERE peer_id = ?2",
+                params![i64::from(enabled), peer_id.as_slice()],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     pub async fn remove_contact(&self, peer_id: PeerId) -> Result<bool, StoreError> {
         self.with_conn(move |conn| {
             let changed = conn.execute(
@@ -1377,6 +1393,23 @@ impl Store {
                 });
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// Returns `true` if a group message with `(group_id, msg_id)` is already persisted.
+    pub async fn has_group_message(
+        &self,
+        group_id: GroupId,
+        msg_id: MsgId,
+    ) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM group_messages WHERE group_id = ?1 AND msg_id = ?2)",
+                params![group_id.as_slice(), msg_id.as_slice()],
+                |r| r.get(0),
+            )?;
+            Ok(exists)
         })
         .await
     }

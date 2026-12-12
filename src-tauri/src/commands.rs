@@ -276,6 +276,19 @@ pub async fn set_contact_trust_impl(
         .map_err(map_core_err)
 }
 
+pub async fn set_contact_auto_accept_impl(
+    state: &AppState,
+    peer_id: String,
+    enabled: bool,
+) -> Result<bool, UiError> {
+    let id = parse_peer_id(&peer_id)?;
+    state
+        .node()
+        .set_contact_auto_accept(id, enabled)
+        .await
+        .map_err(map_core_err)
+}
+
 pub async fn send_message_impl(
     state: &AppState,
     peer_id: String,
@@ -543,6 +556,11 @@ pub async fn update_settings_impl(state: &AppState, settings: Settings) -> Resul
         .set_bandwidth_limits(settings.upload_limit_kbps, settings.download_limit_kbps);
     state
         .node()
+        .configure_mailbox_url(settings.mailbox_url.as_deref())
+        .await
+        .map_err(map_core_err)?;
+    state
+        .node()
         .store()
         .save_settings(&settings)
         .await
@@ -628,6 +646,58 @@ pub async fn open_transfer_folder_impl(
     open_dir_in_os(&target_dir)
 }
 
+/// Opens a completed local file transfer with the OS default application (QoL pack).
+/// Never accepts an arbitrary path from the UI — resolves strictly via `transfer_id` in SQLite.
+pub async fn open_transfer_file_impl(state: &AppState, transfer_id: String) -> Result<(), UiError> {
+    let tid = parse_transfer_id(&transfer_id)?;
+    let Some(rec) = state
+        .node()
+        .store()
+        .get_transfer(tid)
+        .await
+        .map_err(|e| map_core_err(CoreError::Store(e)))?
+    else {
+        return Err(UiError::new(
+            ErrorCode::TransferNotFound,
+            "transfer not found",
+        ));
+    };
+
+    let Some(raw) = rec.local_path.filter(|p| !p.trim().is_empty()) else {
+        return Err(UiError::new(
+            ErrorCode::FileNotFound,
+            "transfer file path is not available",
+        ));
+    };
+    let path = PathBuf::from(raw);
+    if !path.is_file() {
+        return Err(UiError::new(
+            ErrorCode::FileNotFound,
+            "transfer file does not exist",
+        ));
+    }
+    open_file_in_os(&path)
+}
+
+fn open_file_in_os(path: &std::path::Path) -> Result<(), UiError> {
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = std::process::Command::new("xdg-open").arg(path).spawn();
+
+    status.map(|_| ()).map_err(|e| {
+        UiError::new(
+            ErrorCode::InternalError,
+            format!("failed to open file: {e}"),
+        )
+    })
+}
+
 fn open_dir_in_os(dir: &std::path::Path) -> Result<(), UiError> {
     #[cfg(target_os = "windows")]
     let status = std::process::Command::new("explorer").arg(dir).spawn();
@@ -708,6 +778,15 @@ pub async fn set_contact_trust(
     verified: bool,
 ) -> Result<bool, UiError> {
     set_contact_trust_impl(state.inner(), peer_id, verified).await
+}
+
+#[tauri::command]
+pub async fn set_contact_auto_accept(
+    state: State<'_, AppState>,
+    peer_id: String,
+    enabled: bool,
+) -> Result<bool, UiError> {
+    set_contact_auto_accept_impl(state.inner(), peer_id, enabled).await
 }
 
 #[tauri::command]
@@ -989,6 +1068,14 @@ pub async fn open_transfer_folder(
     transfer_id: String,
 ) -> Result<(), UiError> {
     open_transfer_folder_impl(state.inner(), transfer_id).await
+}
+
+#[tauri::command]
+pub async fn open_transfer_file(
+    state: State<'_, AppState>,
+    transfer_id: String,
+) -> Result<(), UiError> {
+    open_transfer_file_impl(state.inner(), transfer_id).await
 }
 
 #[tauri::command]

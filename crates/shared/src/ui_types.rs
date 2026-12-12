@@ -309,6 +309,20 @@ pub enum Language {
     En,
 }
 
+/// Supported UI color themes (QoL pack).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Application settings persisted in SQLite `settings` table (SPEC §13, §19.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -327,6 +341,19 @@ pub struct Settings {
     /// Download bandwidth limit in KiB/s (`0` = unlimited, SPEC §19.1).
     #[serde(default)]
     pub download_limit_kbps: u64,
+    /// Optional HTTP URL of an Untrusted E2EE Mailbox Server (e.g. `http://127.0.0.1:8787`)
+    /// used for offline-first group chat and multi-device sync (SPEC §19.3).
+    #[serde(default)]
+    pub mailbox_url: Option<String>,
+    /// UI color theme (`dark`, `light`, or `system`).
+    #[serde(default)]
+    pub theme: Theme,
+    /// Automatically resume interrupted outgoing transfers when a peer reconnects.
+    #[serde(default = "default_true")]
+    pub auto_resume_transfers: bool,
+    /// Emit native OS notifications when messages or file offers arrive in the background.
+    #[serde(default = "default_true")]
+    pub notifications_enabled: bool,
 }
 
 impl Default for Settings {
@@ -343,6 +370,10 @@ impl Default for Settings {
             minimize_to_tray: true,
             upload_limit_kbps: DEFAULT_UPLOAD_LIMIT_KBPS,
             download_limit_kbps: DEFAULT_DOWNLOAD_LIMIT_KBPS,
+            mailbox_url: None,
+            theme: Theme::Dark,
+            auto_resume_transfers: true,
+            notifications_enabled: true,
         }
     }
 }

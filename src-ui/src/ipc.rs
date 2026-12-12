@@ -241,6 +241,16 @@ pub async fn set_contact_trust(peer_id: String, verified: bool) -> Result<bool, 
     invoke_cmd("set_contact_trust", &Args { peer_id, verified }).await
 }
 
+pub async fn set_contact_auto_accept(peer_id: String, enabled: bool) -> Result<bool, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        peer_id: String,
+        enabled: bool,
+    }
+    invoke_cmd("set_contact_auto_accept", &Args { peer_id, enabled }).await
+}
+
 pub async fn send_message(
     peer_id: String,
     body: String,
@@ -446,6 +456,15 @@ pub async fn open_transfer_folder(transfer_id: String) -> Result<(), UiError> {
         transfer_id: String,
     }
     invoke_cmd("open_transfer_folder", &Args { transfer_id }).await
+}
+
+pub async fn open_transfer_file(transfer_id: String) -> Result<(), UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        transfer_id: String,
+    }
+    invoke_cmd("open_transfer_file", &Args { transfer_id }).await
 }
 
 pub async fn export_diagnostic_logs() -> Result<String, UiError> {

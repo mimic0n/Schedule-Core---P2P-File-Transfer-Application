@@ -56,6 +56,10 @@ pub struct ProcessedE2eeOutcome {
     pub group_messages: Vec<GroupMessageRecord>,
     pub groups_updated: Vec<GroupRecord>,
     pub sync_events_applied: usize,
+    /// Newly accepted `SenderKeyDist` messages eligible for forwarding to other group members.
+    pub forward_sender_keys: Vec<InnerE2eeMsg>,
+    /// Newly accepted `GroupEnvelope` messages eligible for forwarding to other group members.
+    pub forward_group_envelopes: Vec<GroupEnvelope>,
 }
 
 /// Manages Account/Device certificates, Double Ratchet sessions, Sender Keys,
@@ -146,6 +150,62 @@ impl GroupSyncService {
 
     pub async fn attach_mailbox(&self, mailbox: Arc<dyn UntrustedMailbox>) {
         *self.mailbox.write().await = Some(mailbox);
+    }
+
+    pub async fn detach_mailbox(&self) {
+        *self.mailbox.write().await = None;
+    }
+
+    pub async fn has_mailbox(&self) -> bool {
+        self.mailbox.read().await.is_some()
+    }
+
+    /// Publishes our signed public [`DeviceCertificate`] to the attached mailbox so peers can
+    /// encrypt offline group invites/messages for us before a direct QUIC session completes.
+    pub async fn publish_local_cert_to_mailbox(&self) {
+        let mb_opt = self.mailbox.read().await.clone();
+        let Some(mb) = mb_opt else {
+            return;
+        };
+        let cert = self.local_cert.read().await.clone();
+        let Ok(blob) = postcard::to_allocvec(&cert) else {
+            return;
+        };
+        let dev_id = self.local_device_id;
+        let _ = tokio::task::spawn_blocking(move || {
+            mb.publish_cert(dev_id, &blob);
+        })
+        .await;
+    }
+
+    async fn resolve_device_or_fetch_from_mailbox(
+        &self,
+        device_id: DeviceId,
+    ) -> Result<Option<DeviceRecord>, CoreError> {
+        if let Some(dev) = self.store.get_device(device_id).await? {
+            return Ok(Some(dev));
+        }
+        let mb_opt = self.mailbox.read().await.clone();
+        let Some(mb) = mb_opt else {
+            return Ok(None);
+        };
+        let blob_opt = tokio::task::spawn_blocking(move || mb.fetch_cert(device_id))
+            .await
+            .ok()
+            .flatten();
+        let Some(blob) = blob_opt else {
+            return Ok(None);
+        };
+        let Ok(cert) = postcard::from_bytes::<DeviceCertificate>(&blob) else {
+            return Ok(None);
+        };
+        if cert.device_id != device_id {
+            return Ok(None);
+        }
+        if self.register_remote_cert(cert).await.is_err() {
+            return Ok(None);
+        }
+        Ok(self.store.get_device(device_id).await?)
     }
 
     /// Exports a [`DeviceLinkBundle`] so a secondary device can join this `AccountId`.
@@ -239,8 +299,7 @@ impl GroupSyncService {
         inner: &InnerE2eeMsg,
     ) -> Result<E2eeEnvelope, CoreError> {
         let dev = self
-            .store
-            .get_device(recipient_device_id)
+            .resolve_device_or_fetch_from_mailbox(recipient_device_id)
             .await?
             .ok_or_else(|| {
                 CoreError::InvalidInput("recipient device certificate not registered".to_owned())
@@ -285,13 +344,17 @@ impl GroupSyncService {
         };
         let payload =
             postcard::to_allocvec(envelope).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
-        mb.deposit(MailboxRecord {
+        let record = MailboxRecord {
             envelope_id: envelope.envelope_id,
             recipient_device_id: envelope.recipient_device_id,
             payload,
             stored_at_ms: now_unix_ms(),
             ttl_ms: DEFAULT_MAILBOX_TTL_MS,
-        });
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            mb.deposit(record);
+        })
+        .await;
         Ok(true)
     }
 
@@ -304,8 +367,7 @@ impl GroupSyncService {
             return Err(CryptoError::EnvelopeMismatch.into());
         }
         let sender_dev = self
-            .store
-            .get_device(envelope.sender_device_id)
+            .resolve_device_or_fetch_from_mailbox(envelope.sender_device_id)
             .await?
             .ok_or_else(|| {
                 CoreError::InvalidInput("sender device certificate not registered".to_owned())
@@ -353,11 +415,18 @@ impl GroupSyncService {
         let Some(mb) = mb_opt else {
             return Ok(ProcessedE2eeOutcome::default());
         };
-        let records = mb.fetch(self.local_device_id, now_unix_ms());
+        let local_id = self.local_device_id;
+        let now = now_unix_ms();
+        let mb_fetch = Arc::clone(&mb);
+        let records = tokio::task::spawn_blocking(move || mb_fetch.fetch(local_id, now))
+            .await
+            .unwrap_or_default();
         let mut combined = ProcessedE2eeOutcome::default();
         for rec in records {
             let Ok(env) = postcard::from_bytes::<E2eeEnvelope>(&rec.payload) else {
-                mb.delete(self.local_device_id, rec.envelope_id);
+                let mb_del = Arc::clone(&mb);
+                let env_id = rec.envelope_id;
+                let _ = tokio::task::spawn_blocking(move || mb_del.delete(local_id, env_id)).await;
                 continue;
             };
             match self.handle_e2ee_envelope(&env).await {
@@ -365,7 +434,10 @@ impl GroupSyncService {
                     combined.group_messages.extend(out.group_messages);
                     combined.groups_updated.extend(out.groups_updated);
                     combined.sync_events_applied += out.sync_events_applied;
-                    mb.delete(self.local_device_id, rec.envelope_id);
+                    let mb_del = Arc::clone(&mb);
+                    let env_id = rec.envelope_id;
+                    let _ =
+                        tokio::task::spawn_blocking(move || mb_del.delete(local_id, env_id)).await;
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "failed to decrypt/apply mailbox envelope");
@@ -380,12 +452,14 @@ impl GroupSyncService {
     // -------------------------------------------------------------------------
 
     /// Creates a new group locally, generates our Sender Key, and returns the persisted
-    /// [`GroupRecord`] along with per-member Double Ratchet envelopes (`GroupInvite` + `SenderKeyDist`).
-    pub async fn create_group_and_prepare_envelopes(
+    /// [`GroupRecord`] along with per-member plaintext [`InnerE2eeMsg`] payloads
+    /// (`GroupInvite` + `SenderKeyDist`) to be encrypted and delivered (or queued until
+    /// each member's `DeviceCertificate` and session are ready).
+    pub async fn create_group_and_prepare_payloads(
         &self,
         name: String,
         mut members: Vec<DeviceId>,
-    ) -> Result<(GroupRecord, Vec<E2eeEnvelope>), CoreError> {
+    ) -> Result<(GroupRecord, Vec<(DeviceId, InnerE2eeMsg)>), CoreError> {
         let trimmed = name.trim().to_owned();
         if trimmed.is_empty() || trimmed.len() > MAX_GROUP_NAME_BYTES {
             return Err(CoreError::InvalidInput("invalid group name".to_owned()));
@@ -426,34 +500,67 @@ impl GroupSyncService {
             chain_index: sk_state.chain_index,
         };
 
-        let mut envelopes = Vec::new();
+        let mut payloads = Vec::new();
         for &member_id in &members {
             if member_id == self.local_device_id {
                 continue;
             }
-            if let Ok(env_inv) = self
-                .encrypt_e2ee_for(member_id, &InnerE2eeMsg::GroupInvite(invite.clone()))
-                .await
-            {
-                envelopes.push(env_inv);
-            }
-            if let Ok(env_sk) = self.encrypt_e2ee_for(member_id, &sk_dist).await {
-                envelopes.push(env_sk);
-            }
+            payloads.push((member_id, InnerE2eeMsg::GroupInvite(invite.clone())));
+            payloads.push((member_id, sk_dist.clone()));
         }
 
-        Ok((group, envelopes))
+        Ok((group, payloads))
+    }
+
+    /// Prepares `GroupInvite` + current local `SenderKeyDist` payloads for all persisted groups
+    /// that contain `peer_id`, so a peer that was offline or lacked a `DeviceCertificate` when
+    /// the group was created receives the group metadata and key upon connecting.
+    pub async fn prepare_group_sync_for_peer(
+        &self,
+        peer_id: DeviceId,
+    ) -> Result<Vec<InnerE2eeMsg>, CoreError> {
+        let groups = self.store.list_groups().await?;
+        let mut payloads = Vec::new();
+        for group in groups {
+            if !group.members.contains(&peer_id) {
+                continue;
+            }
+            payloads.push(InnerE2eeMsg::GroupInvite(GroupInvite {
+                group_id: group.group_id,
+                name: group.name,
+                creator_device_id: group.creator_device_id,
+                member_device_ids: group.members,
+                created_at_ms: group.created_at_ms,
+            }));
+            let sk_state = self.get_or_create_local_sender_key(group.group_id).await?;
+            payloads.push(InnerE2eeMsg::SenderKeyDist {
+                group_id: group.group_id,
+                sender_device_id: self.local_device_id,
+                key_id: sk_state.key_id,
+                chain_key: sk_state.chain_key,
+                chain_index: sk_state.chain_index,
+            });
+        }
+        Ok(payloads)
     }
 
     /// Persists an outgoing group message locally, encrypts & signs a [`GroupEnvelope`] using
-    /// our Sender Key, and wraps per-member Double Ratchet envelopes (plus `SenderKeyDist` if
-    /// needed) so offline members can receive it via the untrusted mailbox.
-    pub async fn prepare_group_message(
+    /// our Sender Key, and prepares per-member payloads (`SenderKeyDist` at the pre-encryption
+    /// `chain_index` + `GroupMsg`) so recipients who missed earlier messages or keys can still
+    /// decrypt immediately.
+    pub async fn prepare_group_message_payloads(
         &self,
         group_id: GroupId,
         body: String,
         hlc: Hlc,
-    ) -> Result<(GroupMessageRecord, GroupEnvelope, Vec<E2eeEnvelope>), CoreError> {
+    ) -> Result<
+        (
+            GroupMessageRecord,
+            GroupEnvelope,
+            Vec<(DeviceId, InnerE2eeMsg)>,
+        ),
+        CoreError,
+    > {
         if body.is_empty() || body.len() > MAX_CHAT_BODY_BYTES {
             return Err(CoreError::InvalidInput(
                 "invalid group message body".to_owned(),
@@ -480,22 +587,19 @@ impl GroupSyncService {
             .insert_group_message_idempotent(rec.clone())
             .await?;
 
-        // Snapshot sender key distribution BEFORE encrypting if chain_index == 0 so new recipients
-        // receive the key at index 0 alongside the message.
+        // Snapshot sender key distribution BEFORE encrypting so any recipient that missed
+        // earlier SenderKeyDist deliveries can initialize/advance to this chain_index cleanly
+        // without ever exposing past chain keys (preserves Forward Secrecy).
         let mut guard = self.sender_keys.lock().await;
         let sk_state = self
             .get_or_create_local_sender_key_locked(&mut guard, group_id)
             .await?;
-        let dist_before = if sk_state.chain_index == 0 {
-            Some(InnerE2eeMsg::SenderKeyDist {
-                group_id,
-                sender_device_id: self.local_device_id,
-                key_id: sk_state.key_id,
-                chain_key: sk_state.chain_key,
-                chain_index: sk_state.chain_index,
-            })
-        } else {
-            None
+        let dist_before = InnerE2eeMsg::SenderKeyDist {
+            group_id,
+            sender_device_id: self.local_device_id,
+            key_id: sk_state.key_id,
+            chain_key: sk_state.chain_key,
+            chain_index: sk_state.chain_index,
         };
 
         let signing_key = SigningKey::from_bytes(&self.local_signing_seed);
@@ -503,25 +607,16 @@ impl GroupSyncService {
         self.persist_sender_key(sk_state).await?;
         drop(guard);
 
-        let mut per_member_envelopes = Vec::new();
+        let mut payloads = Vec::new();
         for &member_id in &group.members {
             if member_id == self.local_device_id {
                 continue;
             }
-            if let Some(ref dist) = dist_before
-                && let Ok(env_sk) = self.encrypt_e2ee_for(member_id, dist).await
-            {
-                per_member_envelopes.push(env_sk);
-            }
-            if let Ok(env_gm) = self
-                .encrypt_e2ee_for(member_id, &InnerE2eeMsg::GroupMsg(group_env.clone()))
-                .await
-            {
-                per_member_envelopes.push(env_gm);
-            }
+            payloads.push((member_id, dist_before.clone()));
+            payloads.push((member_id, InnerE2eeMsg::GroupMsg(group_env.clone())));
         }
 
-        Ok((rec, group_env, per_member_envelopes))
+        Ok((rec, group_env, payloads))
     }
 
     /// Decrypts, verifies, and persists an incoming [`GroupEnvelope`].
@@ -529,6 +624,13 @@ impl GroupSyncService {
         &self,
         env: &GroupEnvelope,
     ) -> Result<Option<GroupMessageRecord>, CoreError> {
+        if self
+            .store
+            .has_group_message(env.group_id, env.msg_id)
+            .await?
+        {
+            return Ok(None);
+        }
         let mut guard = self.sender_keys.lock().await;
         let key = (env.group_id, env.sender_device_id);
         let sk_state = if let Some(s) = guard.get_mut(&key) {
@@ -687,8 +789,44 @@ impl GroupSyncService {
                 chain_index,
             } => {
                 if dist_sender != sender_device_id {
-                    return Err(CryptoError::EnvelopeMismatch.into());
+                    let allowed_relay = match self.store.get_group(group_id).await? {
+                        Some(group) => {
+                            group.members.contains(&sender_device_id)
+                                && group.members.contains(&dist_sender)
+                        }
+                        None => false,
+                    };
+                    if !allowed_relay {
+                        return Err(CryptoError::EnvelopeMismatch.into());
+                    }
                 }
+                if dist_sender == self.local_device_id {
+                    return Ok(outcome);
+                }
+
+                // Ignore stale/duplicate SenderKeyDist for the same key_id to prevent rollback
+                // and break forwarding cycles.
+                let existing = {
+                    let guard = self.sender_keys.lock().await;
+                    guard.get(&(group_id, dist_sender)).cloned()
+                };
+                let existing = match existing {
+                    Some(s) => Some(s),
+                    None => {
+                        let db_key = sender_key_session_name(group_id, dist_sender);
+                        self.store
+                            .get_crypto_session(db_key)
+                            .await?
+                            .and_then(|blob| postcard::from_bytes::<SenderKeyState>(&blob).ok())
+                    }
+                };
+                if let Some(prev) = existing
+                    && prev.key_id == key_id
+                    && prev.chain_index >= chain_index
+                {
+                    return Ok(outcome);
+                }
+
                 let state = SenderKeyState::from_distribution(
                     group_id,
                     dist_sender,
@@ -701,6 +839,15 @@ impl GroupSyncService {
                     .lock()
                     .await
                     .insert((group_id, dist_sender), state);
+                outcome
+                    .forward_sender_keys
+                    .push(InnerE2eeMsg::SenderKeyDist {
+                        group_id,
+                        sender_device_id: dist_sender,
+                        key_id,
+                        chain_key,
+                        chain_index,
+                    });
             }
             InnerE2eeMsg::GroupInvite(inv) => {
                 let rec = GroupRecord {
@@ -716,6 +863,7 @@ impl GroupSyncService {
             InnerE2eeMsg::GroupMsg(gm) => {
                 if let Some(rec) = self.handle_group_envelope(&gm).await? {
                     outcome.group_messages.push(rec);
+                    outcome.forward_group_envelopes.push(gm);
                 }
             }
             InnerE2eeMsg::SyncEvent(ev) => {

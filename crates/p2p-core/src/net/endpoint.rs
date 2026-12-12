@@ -79,6 +79,7 @@ impl EndpointConfig {
 pub struct P2pEndpoint {
     endpoint: Endpoint,
     mdns: Option<MdnsAddressLookup>,
+    has_discovery: bool,
 }
 
 impl std::fmt::Debug for P2pEndpoint {
@@ -129,7 +130,18 @@ impl P2pEndpoint {
             None
         };
 
-        Ok(Self { endpoint, mdns })
+        Ok(Self {
+            endpoint,
+            mdns,
+            has_discovery: config.use_n0_preset || config.mdns_enabled,
+        })
+    }
+
+    /// Returns `true` if global (DNS/Pkarr) or LAN (mDNS) address discovery is enabled,
+    /// meaning peers can be dialed by `EndpointId` alone without a cached socket address.
+    #[must_use]
+    pub fn has_discovery(&self) -> bool {
+        self.has_discovery
     }
 
     /// Returns a reference to the underlying `iroh::Endpoint`.

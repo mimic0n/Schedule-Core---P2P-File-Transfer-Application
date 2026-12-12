@@ -41,7 +41,7 @@ use shared::ui_types::{
 use shared::wire::{
     Ack, AckKind, BatchFileOffer, ByeReason, CancelReason, ChatMsg, CloseCode, ControlMsg,
     DeviceCertificate, DeviceRevocation, E2eeEnvelope, FailReason, FileDecision, FileOffer,
-    FileResult, FileStreamHeader, FolderOffer, Hello, RejectReason, SyncEventPayload,
+    FileResult, FileStreamHeader, FolderOffer, Hello, InnerE2eeMsg, RejectReason, SyncEventPayload,
 };
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -58,9 +58,11 @@ use crate::files::sanitize::{part_file_path, sanitize_filename, sanitize_relativ
 use crate::files::sender::{SenderTransferSpec, stream_file_blocks_with_limiter};
 use crate::group_sync::{DeviceLinkBundle, GroupSyncService, ProcessedE2eeOutcome};
 use crate::identity::{LocalIdentity, SecretStore};
-use crate::mailbox::UntrustedMailbox;
+use crate::mailbox::{HttpMailbox, UntrustedMailbox};
 use crate::net::codec::{read_file_frame, write_file_frame};
-use crate::net::endpoint::{EndpointConfig, P2pEndpoint, close_connection, endpoint_id_to_peer_id};
+use crate::net::endpoint::{
+    EndpointConfig, P2pEndpoint, close_connection, endpoint_id_to_peer_id, peer_id_to_endpoint_id,
+};
 use crate::net::session::{
     PAIRING_APPROVAL_TIMEOUT, PeerSessionHandle, SessionEvent, SessionState,
     perform_outgoing_pairing, read_incoming_pairing_request, spawn_peer_session,
@@ -224,6 +226,8 @@ struct NodeInner {
     transfer_semaphore: Arc<Semaphore>,
     display_name: Arc<RwLock<String>>,
     sessions: Mutex<HashMap<PeerId, PeerSessionHandle>>,
+    pending_inner_e2ee: Mutex<HashMap<DeviceId, Vec<InnerE2eeMsg>>>,
+    pending_envelopes: Mutex<HashMap<DeviceId, Vec<E2eeEnvelope>>>,
     pending_pairings: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     session_event_tx: mpsc::Sender<SessionEvent>,
     node_event_tx: mpsc::Sender<NodeEvent>,
@@ -336,6 +340,8 @@ impl Node {
             transfer_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_TRANSFERS)),
             display_name,
             sessions: Mutex::new(HashMap::new()),
+            pending_inner_e2ee: Mutex::new(HashMap::new()),
+            pending_envelopes: Mutex::new(HashMap::new()),
             pending_pairings: Mutex::new(HashMap::new()),
             session_event_tx,
             node_event_tx,
@@ -358,6 +364,9 @@ impl Node {
 
         // Spawn periodic outbox retry loop
         tokio::spawn(run_outbox_retry_loop(Arc::clone(&node.inner)));
+
+        // Spawn periodic untrusted mailbox sync loop (active only when a mailbox is attached)
+        tokio::spawn(run_mailbox_sync_loop(Arc::clone(&node.inner)));
 
         // Spawn incoming QUIC connection accept loop
         tokio::spawn(run_accept_loop(Arc::clone(&node.inner)));
@@ -522,6 +531,19 @@ impl Node {
             TrustLevel::Unverified
         };
         Ok(self.inner.store.set_contact_trust(peer_id, level).await?)
+    }
+
+    /// Updates whether incoming files from `peer_id` are auto-accepted when `Verified` (QoL).
+    pub async fn set_contact_auto_accept(
+        &self,
+        peer_id: PeerId,
+        enabled: bool,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .inner
+            .store
+            .set_contact_auto_accept(peer_id, enabled)
+            .await?)
     }
 
     /// Computes the symmetric Safety Number and QR SVG for a known contact (SPEC §9.3).
@@ -1167,6 +1189,24 @@ impl Node {
     /// Attaches an optional untrusted store-and-forward mailbox for offline E2EE delivery.
     pub async fn attach_mailbox(&self, mailbox: Arc<dyn UntrustedMailbox>) {
         self.inner.group_sync.attach_mailbox(mailbox).await;
+        self.inner.group_sync.publish_local_cert_to_mailbox().await;
+    }
+
+    /// Configures (or clears) an HTTP Untrusted Mailbox Server URL at runtime
+    /// (e.g. `Some("http://127.0.0.1:8787")`).
+    pub async fn configure_mailbox_url(&self, url: Option<&str>) -> Result<(), CoreError> {
+        match url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let mb = HttpMailbox::new(raw).map_err(CoreError::InvalidInput)?;
+                self.attach_mailbox(Arc::new(mb)).await;
+                let _ = self.sync_from_mailbox().await;
+                Ok(())
+            }
+            None => {
+                self.inner.group_sync.detach_mailbox().await;
+                Ok(())
+            }
+        }
     }
 
     /// Exports a [`DeviceLinkBundle`] to link a secondary device under the same `AccountId`.
@@ -1226,19 +1266,20 @@ impl Node {
     }
 
     /// Creates an E2EE group conversation and distributes encrypted invites + Sender Keys
-    /// to all member devices (P2P if online, untrusted mailbox fallback if offline).
+    /// to all member devices (P2P if online, queued until DeviceCert/session ready, or
+    /// untrusted mailbox fallback if attached).
     pub async fn create_group(
         &self,
         name: String,
         members: Vec<DeviceId>,
     ) -> Result<GroupRecord, CoreError> {
-        let (group, envelopes) = self
+        let (group, payloads) = self
             .inner
             .group_sync
-            .create_group_and_prepare_envelopes(name, members)
+            .create_group_and_prepare_payloads(name, members)
             .await?;
-        for env in envelopes {
-            deliver_e2ee_envelope_inner(&self.inner, env).await?;
+        for (member_id, inner_msg) in payloads {
+            deliver_inner_e2ee_inner(&self.inner, member_id, inner_msg).await?;
         }
         let _ = self
             .inner
@@ -1248,20 +1289,20 @@ impl Node {
         Ok(group)
     }
 
-    /// Sends an offline-first E2EE group message (Sender Key + Double Ratchet mailbox fallback).
+    /// Sends an offline-first E2EE group message (Sender Key + Double Ratchet delivery/queue).
     pub async fn send_group_message(
         &self,
         group_id: GroupId,
         body: String,
     ) -> Result<MsgId, CoreError> {
         let hlc = shared::hlc::Hlc::new(now_unix_ms(), 0);
-        let (rec, _group_env, per_member_envelopes) = self
+        let (rec, _group_env, payloads) = self
             .inner
             .group_sync
-            .prepare_group_message(group_id, body, hlc)
+            .prepare_group_message_payloads(group_id, body, hlc)
             .await?;
-        for env in per_member_envelopes {
-            deliver_e2ee_envelope_inner(&self.inner, env).await?;
+        for (member_id, inner_msg) in payloads {
+            deliver_inner_e2ee_inner(&self.inner, member_id, inner_msg).await?;
         }
         let _ = self
             .inner
@@ -1293,7 +1334,7 @@ impl Node {
     /// untrusted mailbox.
     pub async fn sync_from_mailbox(&self) -> Result<ProcessedE2eeOutcome, CoreError> {
         let outcome = self.inner.group_sync.sync_from_mailbox().await?;
-        emit_e2ee_outcome(&self.inner, &outcome).await;
+        emit_e2ee_outcome(&self.inner, None, &outcome).await;
         Ok(outcome)
     }
 
@@ -1334,12 +1375,22 @@ async fn ensure_session_inner(
     if let Some(existing) = guard.get(&peer_id) {
         return existing.clone();
     }
+    // When discovery (DNS/Pkarr or mDNS) is enabled, default to `EndpointAddr::new(id)`
+    // so persisted contacts and incoming-paired peers always auto-dial across restarts
+    // and reconnects without needing a cached socket address.
+    let effective_addr = initial_addr.or_else(|| {
+        if inner.endpoint.has_discovery() {
+            peer_id_to_endpoint_id(&peer_id).ok().map(EndpointAddr::new)
+        } else {
+            None
+        }
+    });
     let handle = spawn_peer_session(
         inner.peer_id,
         peer_id,
         inner.endpoint.clone(),
         Arc::clone(&inner.display_name),
-        initial_addr,
+        effective_addr,
         inner.session_event_tx.clone(),
         inner.shutdown.child_token(),
     );
@@ -1382,6 +1433,8 @@ async fn run_session_event_loop(inner: Arc<NodeInner>, mut rx: mpsc::Receiver<Se
                                 if let Some(h) = handle {
                                     let _ = h.send_control(ControlMsg::DeviceCert(cert)).await;
                                 }
+                                flush_pending_e2ee_for_peer(&inner_flush, peer_id).await;
+                                auto_resume_peer_transfers_inner(&inner_flush, peer_id).await;
                             });
                         }
                     }
@@ -1508,7 +1561,35 @@ async fn run_session_event_loop(inner: Arc<NodeInner>, mut rx: mpsc::Receiver<Se
                             }
                             ControlMsg::DeviceCert(cert) => {
                                 if cert.device_id == peer_id {
-                                    let _ = inner.group_sync.register_remote_cert(cert.clone()).await;
+                                    match inner.group_sync.register_remote_cert(cert.clone()).await {
+                                        Ok(()) => {
+                                            let inner_sync = Arc::clone(&inner);
+                                            tokio::spawn(async move {
+                                                flush_pending_e2ee_for_peer(&inner_sync, peer_id).await;
+                                                if let Ok(sync_msgs) = inner_sync
+                                                    .group_sync
+                                                    .prepare_group_sync_for_peer(peer_id)
+                                                    .await
+                                                {
+                                                    for m in sync_msgs {
+                                                        let _ = deliver_inner_e2ee_inner(
+                                                            &inner_sync,
+                                                            peer_id,
+                                                            m,
+                                                        )
+                                                        .await;
+                                                    }
+                                                }
+                                            });
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                peer = %short_peer_id(&peer_id),
+                                                error = %err,
+                                                "failed to register incoming DeviceCert"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             ControlMsg::DeviceRevoke(rev) => {
@@ -1516,7 +1597,9 @@ async fn run_session_event_loop(inner: Arc<NodeInner>, mut rx: mpsc::Receiver<Se
                             }
                             ControlMsg::E2ee(env) => {
                                 match inner.group_sync.handle_e2ee_envelope(env).await {
-                                    Ok(outcome) => emit_e2ee_outcome(&inner, &outcome).await,
+                                    Ok(outcome) => {
+                                        emit_e2ee_outcome(&inner, Some(peer_id), &outcome).await;
+                                    }
                                     Err(err) => {
                                         tracing::warn!(
                                             peer = %short_peer_id(&peer_id),
@@ -1625,6 +1708,108 @@ async fn run_outbox_retry_loop(inner: Arc<NodeInner>) {
     }
 }
 
+async fn run_mailbox_sync_loop(inner: Arc<NodeInner>) {
+    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tick_count: u64 = 0;
+
+    loop {
+        tokio::select! {
+            _ = inner.shutdown.cancelled() => return,
+            _ = interval.tick() => {
+                if !inner.group_sync.has_mailbox().await {
+                    continue;
+                }
+                if tick_count % 10 == 0 {
+                    inner.group_sync.publish_local_cert_to_mailbox().await;
+                }
+                tick_count = tick_count.wrapping_add(1);
+
+                // Retry any deferred E2EE payloads now that certs may be available on the mailbox.
+                let pending_peers: Vec<DeviceId> = {
+                    let guard = inner.pending_inner_e2ee.lock().await;
+                    guard.keys().copied().collect()
+                };
+                for peer_id in pending_peers {
+                    let msgs = {
+                        let mut guard = inner.pending_inner_e2ee.lock().await;
+                        guard.remove(&peer_id).unwrap_or_default()
+                    };
+                    for m in msgs {
+                        let _ = deliver_inner_e2ee_inner(&inner, peer_id, m).await;
+                    }
+                }
+
+                if let Ok(outcome) = inner.group_sync.sync_from_mailbox().await
+                    && (!outcome.groups_updated.is_empty()
+                        || !outcome.group_messages.is_empty()
+                        || outcome.sync_events_applied > 0)
+                {
+                    emit_e2ee_outcome(&inner, None, &outcome).await;
+                }
+            }
+        }
+    }
+}
+
+/// Automatically resumes interrupted outgoing transfers for `peer_id` on reconnect when
+/// `settings.auto_resume_transfers` is enabled (QoL pack).
+async fn auto_resume_peer_transfers_inner(inner: &Arc<NodeInner>, peer_id: PeerId) {
+    let settings = inner.store.load_settings().await.unwrap_or_default();
+    if !settings.auto_resume_transfers {
+        return;
+    }
+    let Ok(transfers) = inner.store.list_transfers().await else {
+        return;
+    };
+    let handle = {
+        let guard = inner.sessions.lock().await;
+        guard.get(&peer_id).cloned()
+    };
+    let Some(h) = handle else {
+        return;
+    };
+
+    for mut rec in transfers {
+        if rec.peer_id != peer_id || !rec.outgoing {
+            continue;
+        }
+        if !matches!(rec.state, TransferState::Paused | TransferState::Failed) {
+            continue;
+        }
+        if inner
+            .active_transfers
+            .lock()
+            .await
+            .contains_key(&rec.transfer_id)
+        {
+            continue;
+        }
+        rec.state = TransferState::Accepted;
+        rec.error = None;
+        rec.updated_at_ms = now_unix_ms();
+        let _ = inner.store.upsert_transfer(rec.clone()).await;
+
+        let offer = FileOffer {
+            transfer_id: rec.transfer_id,
+            file_name: rec.file_name,
+            size: rec.size,
+            block_size: rec.block_size,
+            sha256: rec.sha256,
+            mtime_unix: rec.src_mtime,
+        };
+        let wire_msg = match rec.batch_id {
+            Some(bid) => ControlMsg::BatchFileOffer(BatchFileOffer {
+                offer,
+                batch_id: bid,
+                relative_path: rec.relative_path,
+            }),
+            None => ControlMsg::FileOffer(offer),
+        };
+        let _ = h.send_control(wire_msg).await;
+    }
+}
+
 async fn emit_transfer_state(
     inner: &Arc<NodeInner>,
     transfer_id: TransferId,
@@ -1643,8 +1828,35 @@ async fn emit_transfer_state(
         .await;
 }
 
+const MAX_PENDING_E2EE_PER_PEER: usize = 512;
+
+/// Encrypts `inner_msg` for `recipient` if its `DeviceCertificate` is already registered and
+/// delivers it (or queues it until `DeviceCert` / `SessionState::Ready` arrives).
+async fn deliver_inner_e2ee_inner(
+    inner: &Arc<NodeInner>,
+    recipient: DeviceId,
+    inner_msg: InnerE2eeMsg,
+) -> Result<(), CoreError> {
+    match inner
+        .group_sync
+        .encrypt_e2ee_for(recipient, &inner_msg)
+        .await
+    {
+        Ok(env) => deliver_e2ee_envelope_inner(inner, env).await,
+        Err(_) => {
+            let mut guard = inner.pending_inner_e2ee.lock().await;
+            let queue = guard.entry(recipient).or_default();
+            if queue.len() < MAX_PENDING_E2EE_PER_PEER {
+                queue.push(inner_msg);
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Delivers a Double Ratchet [`E2eeEnvelope`] directly over P2P if `recipient_device_id`
-/// has a live session, or falls back to depositing it into the untrusted mailbox when offline.
+/// has a live session, otherwise deposits it into the untrusted mailbox (if attached) or
+/// queues it in memory for delivery as soon as the peer session becomes `Ready`.
 async fn deliver_e2ee_envelope_inner(
     inner: &Arc<NodeInner>,
     env: E2eeEnvelope,
@@ -1659,8 +1871,63 @@ async fn deliver_e2ee_envelope_inner(
     {
         return Ok(());
     }
-    let _ = inner.group_sync.deposit_to_mailbox(&env).await?;
+    let deposited = inner.group_sync.deposit_to_mailbox(&env).await?;
+    if !deposited {
+        let mut guard = inner.pending_envelopes.lock().await;
+        let queue = guard.entry(recipient).or_default();
+        if queue.len() < MAX_PENDING_E2EE_PER_PEER {
+            queue.push(env);
+        }
+    }
     Ok(())
+}
+
+/// Flushes any queued encrypted envelopes and deferred plaintext E2EE payloads for `peer_id`
+/// once its session is `Ready` and/or its `DeviceCertificate` has been registered.
+async fn flush_pending_e2ee_for_peer(inner: &Arc<NodeInner>, peer_id: DeviceId) {
+    let handle = {
+        let guard = inner.sessions.lock().await;
+        guard.get(&peer_id).cloned()
+    };
+    let Some(h) = handle else {
+        return;
+    };
+
+    // 1. Flush already-encrypted Double Ratchet envelopes in exact FIFO order.
+    let pending_envs = {
+        let mut guard = inner.pending_envelopes.lock().await;
+        guard.remove(&peer_id).unwrap_or_default()
+    };
+    if !pending_envs.is_empty() {
+        let mut remaining = Vec::new();
+        let mut failed = false;
+        for env in pending_envs {
+            if failed {
+                remaining.push(env);
+                continue;
+            }
+            if h.send_control(ControlMsg::E2ee(env.clone())).await.is_err() {
+                failed = true;
+                remaining.push(env);
+            }
+        }
+        if !remaining.is_empty() {
+            let mut guard = inner.pending_envelopes.lock().await;
+            let entry = guard.entry(peer_id).or_default();
+            remaining.append(entry);
+            *entry = remaining;
+            return;
+        }
+    }
+
+    // 2. Encrypt and deliver any payloads that were deferred before DeviceCert arrived.
+    let pending_inners = {
+        let mut guard = inner.pending_inner_e2ee.lock().await;
+        guard.remove(&peer_id).unwrap_or_default()
+    };
+    for msg in pending_inners {
+        let _ = deliver_inner_e2ee_inner(inner, peer_id, msg).await;
+    }
 }
 
 async fn broadcast_sync_event_inner(
@@ -1678,7 +1945,11 @@ async fn broadcast_sync_event_inner(
     Ok(())
 }
 
-async fn emit_e2ee_outcome(inner: &Arc<NodeInner>, outcome: &ProcessedE2eeOutcome) {
+async fn emit_e2ee_outcome(
+    inner: &Arc<NodeInner>,
+    origin_peer_id: Option<PeerId>,
+    outcome: &ProcessedE2eeOutcome,
+) {
     for group in &outcome.groups_updated {
         let _ = inner
             .node_event_tx
@@ -1698,6 +1969,54 @@ async fn emit_e2ee_outcome(inner: &Arc<NodeInner>, outcome: &ProcessedE2eeOutcom
                 count: outcome.sync_events_applied,
             })
             .await;
+    }
+
+    // Relay newly accepted SenderKeyDist and GroupMsg payloads to other group members that
+    // we have a direct session with (enables star-topology groups where B and C are not
+    // directly paired, while deduplication prevents loops in full-mesh groups).
+    for sk_dist in &outcome.forward_sender_keys {
+        if let InnerE2eeMsg::SenderKeyDist {
+            group_id,
+            sender_device_id: dist_sender,
+            ..
+        } = sk_dist
+            && let Ok(Some(group)) = inner.store.get_group(*group_id).await
+        {
+            for &member_id in &group.members {
+                if member_id == inner.peer_id
+                    || member_id == *dist_sender
+                    || origin_peer_id == Some(member_id)
+                {
+                    continue;
+                }
+                let has_session = inner.sessions.lock().await.contains_key(&member_id);
+                if has_session {
+                    let _ = deliver_inner_e2ee_inner(inner, member_id, sk_dist.clone()).await;
+                }
+            }
+        }
+    }
+
+    for gm in &outcome.forward_group_envelopes {
+        if let Ok(Some(group)) = inner.store.get_group(gm.group_id).await {
+            for &member_id in &group.members {
+                if member_id == inner.peer_id
+                    || member_id == gm.sender_device_id
+                    || origin_peer_id == Some(member_id)
+                {
+                    continue;
+                }
+                let has_session = inner.sessions.lock().await.contains_key(&member_id);
+                if has_session {
+                    let _ = deliver_inner_e2ee_inner(
+                        inner,
+                        member_id,
+                        InnerE2eeMsg::GroupMsg(gm.clone()),
+                    )
+                    .await;
+                }
+            }
+        }
     }
 }
 

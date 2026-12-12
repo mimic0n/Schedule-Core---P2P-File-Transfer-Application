@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/shared",
     "crates/p2p-core",
+    "crates/mailbox-server",
     "src-tauri",
     "src-ui",
 ]
@@ -26,7 +27,7 @@ iroh-mdns-address-lookup = "=0.6.1"
 
 # Serialization & Crypto
 serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 postcard = { version = "=1.2.0", features = ["alloc"] }
 data-encoding = "=2.11.1"
 qrcode = { version = "=0.15.0", default-features = false, features = ["svg"] }
@@ -50,8 +51,9 @@ keyring = "=4.2.0"
 tauri = "=2.13.0"
 tauri-build = "=2.8.0"
 tauri-plugin-dialog = "=2.9.0"
+tauri-plugin-notification = "=2.8.1"
 tauri-plugin-process = "=2.3.1"
-tauri-plugin-updater = "=2.12.0"
+tauri-plugin-updater = { version = "=2.12.0", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 # Frontend UI (Leptos CSR -> wasm32)
 leptos = { version = "=0.8.23", features = ["csr"] }

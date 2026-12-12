@@ -4,7 +4,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use leptos::prelude::*;
-use shared::ui_types::{Language, TicketInfo, TicketOptions};
+use shared::ui_types::{Language, Theme, TicketInfo, TicketOptions};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::format::format_bytes;
@@ -29,6 +29,7 @@ pub fn Modals() -> impl IntoView {
             ActiveModal::MultiSend => view! { <MultiSendModal /> }.into_any(),
             ActiveModal::CreateGroup => view! { <CreateGroupModal /> }.into_any(),
             ActiveModal::LinkedDevices => view! { <LinkedDevicesModal /> }.into_any(),
+            ActiveModal::QuickSearch => view! { <QuickSearchModal /> }.into_any(),
         }}
     }
 }
@@ -410,6 +411,10 @@ fn SettingsModal() -> impl IntoView {
     let orphan_days = RwSignal::new(current.orphan_part_retention_days.to_string());
     let upload_limit = RwSignal::new(current.upload_limit_kbps.to_string());
     let download_limit = RwSignal::new(current.download_limit_kbps.to_string());
+    let mailbox_url = RwSignal::new(current.mailbox_url.clone().unwrap_or_default());
+    let theme = RwSignal::new(current.theme);
+    let auto_resume_transfers = RwSignal::new(current.auto_resume_transfers);
+    let notifications_enabled = RwSignal::new(current.notifications_enabled);
     let minimize_to_tray = RwSignal::new(current.minimize_to_tray);
     let export_status = RwSignal::new(Option::<String>::None);
     let update_status = RwSignal::new(Option::<shared::ui_types::UpdateCheckResult>::None);
@@ -421,6 +426,9 @@ fn SettingsModal() -> impl IntoView {
         updated.download_dir = download_dir.get_untracked();
         updated.mdns_enabled = mdns_enabled.get_untracked();
         updated.language = language.get_untracked();
+        updated.theme = theme.get_untracked();
+        updated.auto_resume_transfers = auto_resume_transfers.get_untracked();
+        updated.notifications_enabled = notifications_enabled.get_untracked();
         updated.minimize_to_tray = minimize_to_tray.get_untracked();
         if let Ok(n) = max_concurrent.get_untracked().trim().parse::<usize>() {
             updated.max_concurrent_transfers = n;
@@ -434,6 +442,12 @@ fn SettingsModal() -> impl IntoView {
         if let Ok(kbps) = download_limit.get_untracked().trim().parse::<u64>() {
             updated.download_limit_kbps = kbps;
         }
+        let mb_trimmed = mailbox_url.get_untracked().trim().to_owned();
+        updated.mailbox_url = if mb_trimmed.is_empty() {
+            None
+        } else {
+            Some(mb_trimmed)
+        };
         let new_name = display_name.get_untracked().trim().to_owned();
 
         spawn_local(async move {
@@ -522,6 +536,31 @@ fn SettingsModal() -> impl IntoView {
                 </div>
 
                 <div class="field">
+                    <label>{move || state.locale().strings().settings_theme}</label>
+                    <select
+                        class="select"
+                        on:change=move |ev| {
+                            let next = match event_target_value(&ev).as_str() {
+                                "light" => Theme::Light,
+                                "system" => Theme::System,
+                                _ => Theme::Dark,
+                            };
+                            theme.set(next);
+                        }
+                    >
+                        <option value="dark" selected=move || theme.get() == Theme::Dark>
+                            {move || state.locale().strings().theme_dark}
+                        </option>
+                        <option value="light" selected=move || theme.get() == Theme::Light>
+                            {move || state.locale().strings().theme_light}
+                        </option>
+                        <option value="system" selected=move || theme.get() == Theme::System>
+                            {move || state.locale().strings().theme_system}
+                        </option>
+                    </select>
+                </div>
+
+                <div class="field">
                     <label>{move || state.locale().strings().settings_max_concurrent}</label>
                     <input
                         class="input"
@@ -597,6 +636,17 @@ fn SettingsModal() -> impl IntoView {
                     />
                 </div>
 
+                <div class="field">
+                    <label>{move || state.locale().strings().settings_mailbox_url}</label>
+                    <input
+                        class="input"
+                        type="text"
+                        placeholder="http://127.0.0.1:8787"
+                        prop:value=move || mailbox_url.get()
+                        on:input=move |ev| mailbox_url.set(event_target_value(&ev))
+                    />
+                </div>
+
                 <label class="checkbox-row">
                     <input
                         type="checkbox"
@@ -613,6 +663,24 @@ fn SettingsModal() -> impl IntoView {
                         on:change=move |ev| minimize_to_tray.set(event_target_checked(&ev))
                     />
                     <span>{move || state.locale().strings().settings_minimize_tray}</span>
+                </label>
+
+                <label class="checkbox-row">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || auto_resume_transfers.get()
+                        on:change=move |ev| auto_resume_transfers.set(event_target_checked(&ev))
+                    />
+                    <span>{move || state.locale().strings().settings_auto_resume}</span>
+                </label>
+
+                <label class="checkbox-row">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || notifications_enabled.get()
+                        on:change=move |ev| notifications_enabled.set(event_target_checked(&ev))
+                    />
+                    <span>{move || state.locale().strings().settings_notifications}</span>
                 </label>
 
                 <div class="field" style="margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap;">
@@ -1064,6 +1132,99 @@ fn LinkedDevicesModal() -> impl IntoView {
                     </button>
                     <button
                         class="btn primary"
+                        type="button"
+                        on:click=move |_| state.active_modal.set(ActiveModal::None)
+                    >
+                        {move || state.locale().strings().btn_close}
+                    </button>
+                </div>
+            </div>
+        </div>
+    }
+}
+
+#[component]
+fn QuickSearchModal() -> impl IntoView {
+    let state = expect_context::<AppUiState>();
+    let query = RwSignal::new(String::new());
+
+    let filtered_contacts = Memo::new(move |_| {
+        let q = query.get().trim().to_ascii_lowercase();
+        state
+            .contacts
+            .get()
+            .into_iter()
+            .filter(|c| q.is_empty() || c.display_name.to_ascii_lowercase().contains(&q))
+            .collect::<Vec<_>>()
+    });
+
+    let filtered_groups = Memo::new(move |_| {
+        let q = query.get().trim().to_ascii_lowercase();
+        state
+            .groups
+            .get()
+            .into_iter()
+            .filter(|g| q.is_empty() || g.name.to_ascii_lowercase().contains(&q))
+            .collect::<Vec<_>>()
+    });
+
+    view! {
+        <div class="modal-backdrop" role="dialog" aria-modal="true">
+            <div class="modal-card">
+                <h2>{move || state.locale().strings().modal_quick_search_title}</h2>
+                <div class="field">
+                    <input
+                        class="input"
+                        type="text"
+                        autofocus=true
+                        placeholder=move || state.locale().strings().quick_search_placeholder
+                        prop:value=move || query.get()
+                        on:input=move |ev| query.set(event_target_value(&ev))
+                    />
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 4px; max-height: 240px; overflow-y: auto;">
+                    <For
+                        each=move || filtered_contacts.get()
+                        key=|c| c.peer_id.clone()
+                        children=move |c| {
+                            let pid = c.peer_id.clone();
+                            view! {
+                                <button
+                                    class="contact-item"
+                                    type="button"
+                                    on:click=move |_| {
+                                        state.select_peer(pid.clone());
+                                        state.active_modal.set(ActiveModal::None);
+                                    }
+                                >
+                                    <span>{c.display_name}</span>
+                                </button>
+                            }
+                        }
+                    />
+                    <For
+                        each=move || filtered_groups.get()
+                        key=|g| g.group_id.clone()
+                        children=move |g| {
+                            let gid = g.group_id.clone();
+                            view! {
+                                <button
+                                    class="contact-item"
+                                    type="button"
+                                    on:click=move |_| {
+                                        state.select_group(gid.clone());
+                                        state.active_modal.set(ActiveModal::None);
+                                    }
+                                >
+                                    <span>{g.name} " " <span class="badge verified">"E2EE"</span></span>
+                                </button>
+                            }
+                        }
+                    />
+                </div>
+                <div class="modal-actions">
+                    <button
+                        class="btn"
                         type="button"
                         on:click=move |_| state.active_modal.set(ActiveModal::None)
                     >

@@ -37,6 +37,7 @@ pub fn TransferTray() -> impl IntoView {
                         let tid_resume = tr.transfer_id.clone();
                         let tid_cancel = tr.transfer_id.clone();
                         let tid_open = tr.transfer_id.clone();
+                        let tid_open_file = tr.transfer_id.clone();
                         let tid_speed = tr.transfer_id.clone();
                         let pct = progress_percent(tr.bytes_done, tr.size);
                         let tr_state = tr.state;
@@ -176,6 +177,20 @@ pub fn TransferTray() -> impl IntoView {
                                         view! {
                                             <button
                                                 class="btn small primary"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    let tid = tid_open_file.clone();
+                                                    spawn_local(async move {
+                                                        if let Err(err) = ipc::open_transfer_file(tid).await {
+                                                            state.show_error(err);
+                                                        }
+                                                    });
+                                                }
+                                            >
+                                                {move || state.locale().strings().btn_open_file}
+                                            </button>
+                                            <button
+                                                class="btn small"
                                                 type="button"
                                                 on:click=move |_| {
                                                     let tid = tid_open.clone();

@@ -37,6 +37,7 @@ pub enum ActiveModal {
     MultiSend,
     CreateGroup,
     LinkedDevices,
+    QuickSearch,
 }
 
 /// Central reactive UI state provided via Leptos context.
@@ -58,6 +59,7 @@ pub struct AppUiState {
     pub pending_pairing: RwSignal<Option<PairingRequestInfo>>,
     pub pending_offer: RwSignal<Option<TransferInfo>>,
     pub toast_error: RwSignal<Option<String>>,
+    pub is_dragging_files: RwSignal<bool>,
 }
 
 impl Default for AppUiState {
@@ -86,6 +88,7 @@ impl AppUiState {
             pending_pairing: RwSignal::new(None),
             pending_offer: RwSignal::new(None),
             toast_error: RwSignal::new(None),
+            is_dragging_files: RwSignal::new(false),
         }
     }
 
@@ -234,7 +237,20 @@ impl AppUiState {
         });
 
         // 9. Tauri native drag-and-drop (paths only, supports files & folders, Zero-OOM, SPEC §11.3, §19.1)
+        #[derive(serde::Deserialize)]
+        struct EmptyPayload {}
+        ipc::listen_event::<EmptyPayload, _>("tauri://drag-enter", move |_| {
+            if self.selected_peer.get_untracked().is_some()
+                || self.selected_group.get_untracked().is_some()
+            {
+                self.is_dragging_files.set(true);
+            }
+        });
+        ipc::listen_event::<EmptyPayload, _>("tauri://drag-leave", move |_| {
+            self.is_dragging_files.set(false);
+        });
         ipc::listen_event::<DragDropPayload, _>("tauri://drag-drop", move |payload| {
+            self.is_dragging_files.set(false);
             if let Some(peer_id) = self.selected_peer.get_untracked() {
                 for path in payload.paths {
                     let pid = peer_id.clone();
@@ -244,6 +260,33 @@ impl AppUiState {
                             Err(err) => self.show_error(err),
                         }
                     });
+                }
+            } else if let Some(group_id) = self.selected_group.get_untracked() {
+                let local_id = self.identity.get_untracked().map(|i| i.peer_id);
+                let recipients: Vec<String> = self
+                    .groups
+                    .get_untracked()
+                    .into_iter()
+                    .find(|g| g.group_id == group_id)
+                    .map(|g| {
+                        g.members
+                            .into_iter()
+                            .filter(|m| local_id.as_deref() != Some(m.as_str()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !recipients.is_empty() {
+                    for path in payload.paths {
+                        for pid in recipients.clone() {
+                            let p = path.clone();
+                            spawn_local(async move {
+                                match ipc::offer_path(pid, p).await {
+                                    Ok(_) => self.refresh_transfers().await,
+                                    Err(err) => self.show_error(err),
+                                }
+                            });
+                        }
+                    }
                 }
             }
         });
