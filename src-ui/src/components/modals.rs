@@ -601,6 +601,7 @@ fn SettingsModal() -> impl IntoView {
     let theme = RwSignal::new(current.theme);
     let auto_resume_transfers = RwSignal::new(current.auto_resume_transfers);
     let notifications_enabled = RwSignal::new(current.notifications_enabled);
+    let lan_nearby_enabled = RwSignal::new(current.lan_nearby_enabled);
     let minimize_to_tray = RwSignal::new(current.minimize_to_tray);
     let export_status = RwSignal::new(Option::<String>::None);
     let update_status = RwSignal::new(Option::<shared::ui_types::UpdateCheckResult>::None);
@@ -615,6 +616,7 @@ fn SettingsModal() -> impl IntoView {
         updated.theme = theme.get_untracked();
         updated.auto_resume_transfers = auto_resume_transfers.get_untracked();
         updated.notifications_enabled = notifications_enabled.get_untracked();
+        updated.lan_nearby_enabled = lan_nearby_enabled.get_untracked();
         updated.minimize_to_tray = minimize_to_tray.get_untracked();
         if let Ok(n) = max_concurrent.get_untracked().trim().parse::<usize>() {
             updated.max_concurrent_transfers = n;
@@ -880,6 +882,15 @@ fn SettingsModal() -> impl IntoView {
                                 on:change=move |ev| mdns_enabled.set(event_target_checked(&ev))
                             />
                             <span>{move || state.locale().strings().settings_mdns}</span>
+                        </label>
+
+                        <label class="checkbox-row">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || lan_nearby_enabled.get()
+                                on:change=move |ev| lan_nearby_enabled.set(event_target_checked(&ev))
+                            />
+                            <span>{move || state.locale().strings().settings_lan_nearby}</span>
                         </label>
 
                         <label class="checkbox-row">

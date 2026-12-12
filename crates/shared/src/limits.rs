@@ -6,6 +6,10 @@ pub const ALPN: &[u8] = b"/rustp2p/1";
 /// Wire protocol major version.
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// Reserved sentinel `TicketId` used for ticketless LAN Nearby 1-click pairing
+/// (only accepted when `lan_nearby_enabled` is true and the peer is on the local LAN).
+pub const LAN_NEARBY_TICKET_ID: crate::ids::TicketId = [0u8; 16];
+
 /// `Hello.capabilities` bitflag indicating support for folder transfers & batch offers (SPEC §19.1).
 pub const CAP_FOLDER_TRANSFER: u32 = 1 << 0;
 

@@ -280,7 +280,16 @@ pub mod event_names {
     pub const GROUP_MESSAGE_RECEIVED: &str = "group_message_received";
     pub const GROUP_UPDATED: &str = "group_updated";
     pub const DEVICE_SYNC_APPLIED: &str = "device_sync_applied";
+    pub const NEARBY_PEERS_CHANGED: &str = "nearby_peers_changed";
     pub const APP_ERROR: &str = "app_error";
+}
+
+/// Discovered peer on the local LAN via mDNS (1-click nearby pairing without a ticket).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearbyPeerInfo {
+    pub peer_id: String,
+    pub short_id: String,
+    pub display_name: String,
 }
 
 /// Payload for `peer_status_changed` event (SPEC §11.2).
@@ -363,6 +372,9 @@ pub struct Settings {
     /// Emit native OS notifications when messages or file offers arrive in the background.
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
+    /// Enable LAN Nearby auto-discovery and 1-click ticketless pairing on the local network.
+    #[serde(default = "default_true")]
+    pub lan_nearby_enabled: bool,
 }
 
 impl Default for Settings {
@@ -383,6 +395,7 @@ impl Default for Settings {
             theme: Theme::Dark,
             auto_resume_transfers: true,
             notifications_enabled: true,
+            lan_nearby_enabled: true,
         }
     }
 }

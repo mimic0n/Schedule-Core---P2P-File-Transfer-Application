@@ -104,6 +104,8 @@ pub fn run() {
             commands::list_linked_devices,
             commands::revoke_device,
             commands::sync_from_mailbox,
+            commands::list_nearby_peers,
+            commands::pair_nearby_peer,
         ]);
 
     let app = match builder.build(tauri::generate_context!()) {

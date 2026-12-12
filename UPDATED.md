@@ -2,7 +2,7 @@
 
 > Tài liệu tổng hợp trực quan toàn bộ quá trình xây dựng và cập nhật mã nguồn của **RustP2P v2** (`crates/shared`, `crates/p2p-core`, `crates/mailbox-server`, `src-tauri`, `src-ui`, CI/CD) từ khởi tạo workspace đến hoàn thiện Giai đoạn 11 và Untrusted HTTP Mailbox Server.
 >
-> **Cập nhật lần cuối:** `2026-12-12 19:06 (+07:00)` · **Commit gần nhất trước đợt sửa:** `653fe45`
+> **Cập nhật lần cuối:** `2026-12-13 02:31 (+07:00)` · **Commit gần nhất trước đợt sửa:** `653fe45`
 
 ---
 
@@ -63,6 +63,15 @@ flowchart TD
 ---
 
 ## 3. Chi tiết Các Đợt Cập nhật Mã nguồn (Git History)
+
+### 🟠 Đợt 5 — LAN Nearby: Tự phát hiện & Kết bạn 1 chạm trong mạng cục bộ không cần Ticket (`2026-12-13 02:31 +07:00`)
+> **Mục tiêu:** Triển khai **Phương án 1 (LAN Nearby)** giúp đồng nghiệp trong cùng mạng cục bộ/công ty tự nhìn thấy nhau qua mDNS (Tên hiển thị + 8 ký tự ID) và bấm 1 chạm để gửi yêu cầu kết bạn mà không cần copy/dán ticket thủ công, vẫn giữ bước bấm **Chấp nhận** và xác minh **Safety Number**.
+
+| Hạng mục | Chi tiết triển khai | Tệp mã nguồn trọng tâm |
+| :--- | :--- | :--- |
+| **1. Kiểu dữ liệu & Cài đặt (`shared`)** | • Thêm `NearbyPeerInfo { peer_id, short_id, display_name }`, sự kiện `event_names::NEARBY_PEERS_CHANGED`, hằng `LAN_NEARBY_TICKET_ID = [0u8; 16]`, và cờ `Settings.lan_nearby_enabled` (mặc định `true`). | `crates/shared/src/limits.rs`<br>`crates/shared/src/ui_types.rs` |
+| **2. Khám phá mDNS & Ghép đôi 1 chạm (`p2p-core`)** | • Quảng bá `display_name` qua `UserData` (`rp2p:<tên>`) trên `iroh-mdns-address-lookup` khi bật `lan_nearby_enabled` (xóa ngay khi tắt).<br>• Vòng lặp `run_mdns_nearby_loop` lắng nghe `MdnsAddressLookup::subscribe()` (`tokio-stream = "=0.1.19"` sẵn trong `Cargo.lock`), tự lọc các máy đã có trong danh bạ và phát `NodeEvent::NearbyPeersChanged`.<br>• `Node::pair_nearby_peer` gửi thẳng `PairRequest` với `LAN_NEARBY_TICKET_ID`. `run_accept_loop` và `handle_incoming_pairing` chỉ chấp nhận khi `lan_nearby_enabled == true` và peer đã được phát hiện trên LAN cục bộ, vẫn hiện hộp thoại phê duyệt và lưu trạng thái `Unverified`. | `crates/p2p-core/Cargo.toml`<br>`crates/p2p-core/src/net/endpoint.rs`<br>`crates/p2p-core/src/lib.rs`<br>`crates/p2p-core/tests/phase3_network.rs` |
+| **3. IPC, Sự kiện & Giao diện (`src-tauri`, `src-ui`)** | • Thêm 2 lệnh IPC `list_nearby_peers`, `pair_nearby_peer`, cầu nối sự kiện `nearby_peers_changed`, và hot-reload `lan_nearby_enabled` trong `update_settings_impl`.<br>• Thêm mục **Quanh đây (LAN)** (`Nearby (LAN)`) trên `Sidebar` (hiển thị Tên + 8 ký tự ID + nút **Kết nối** 1 chạm) và công tắc bật/tắt trong `SettingsModal` (đầy đủ i18n `vi`/`en`). | `src-tauri/src/{commands,events,lib}.rs`<br>`src-ui/src/{ipc,state}.rs`<br>`src-ui/src/components/{sidebar,modals}.rs`<br>`src-ui/src/i18n/{mod,vi,en}.rs` |
 
 ### 🟡 Đợt 4 — Sửa lỗi đa cửa sổ Windows, P2P Auto-Reconnect, Chat nhóm thực tế & Untrusted HTTP Mailbox Server (`2026-12-12 16:26 +07:00`)
 > **Mục tiêu:** Khắc phục triệt để các lỗi phát sinh khi debug 3 cửa sổ (`a`, `b`, `c`) cùng lúc trên Windows (xung đột khóa file `os error 32`, app cũ trỏ `127.0.0.1`, các user không thấy nhau Online sau restart, tạo nhóm/nhắn tin nhóm bị rớt gói hoặc mất tin ở mô hình hình sao) và triển khai hoàn chỉnh **Untrusted HTTP Mailbox Server** cho chat nhóm E2EE offline-first.
@@ -137,7 +146,7 @@ flowchart TD
 | Bộ kiểm thử | Tệp | Phạm vi xác minh |
 | :--- | :--- | :--- |
 | **Unit & Property tests** | `crates/shared`, `crates/p2p-core`, `src-tauri`, `src-ui` | HLC, Safety Number, Wire codec, SQLCipher, Double Ratchet, Sender Keys, Updater policy, i18n, Format |
-| **Phase 3 — Network** | `crates/p2p-core/tests/phase3_network.rs` | Kết nối QUIC, phân xử trùng, pairing ticket, ủy quyền danh bạ |
+| **Phase 3 — Network** | `crates/p2p-core/tests/phase3_network.rs` | Kết nối QUIC, phân xử trùng, pairing ticket, ủy quyền danh bạ, và LAN Nearby 1 chạm không cần ticket (bật/tắt công tắc, trạng thái `Unverified`, khớp Safety Number) |
 | **Phase 4 — Chat** | `crates/p2p-core/tests/phase4_chat.rs` | Outbox bền vững, gửi lại khi online, idempotent Ack, phân trang |
 | **Phase 5 — Files** | `crates/p2p-core/tests/phase5_files.rs` | Truyền tệp 50–100 MiB Zero-OOM, `FaultyStream` resume theo block, độ trễ chat p95 ≤ 200 ms |
 | **Phase 6 — Tauri IPC** | `src-tauri/tests/commands_integration.rs` | 22+ lệnh IPC chạy trực tiếp trên 2 `Node` thật, kiểm tra CSP & capabilities |

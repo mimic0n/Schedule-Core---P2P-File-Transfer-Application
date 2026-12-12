@@ -7,8 +7,9 @@ use std::collections::HashMap;
 use leptos::prelude::*;
 use shared::ui_types::{
     ContactInfo, DeviceInfo, GroupInfo, GroupMessageInfo, IdentityInfo, MessageInfo,
-    MessageStatusChangedEvent, PairingRequestInfo, PeerStatusChangedEvent, SafetyNumberInfo,
-    Settings, TransferInfo, TransferProgress, TransferStateChangedEvent, UiError, event_names,
+    MessageStatusChangedEvent, NearbyPeerInfo, PairingRequestInfo, PeerStatusChangedEvent,
+    SafetyNumberInfo, Settings, TransferInfo, TransferProgress, TransferStateChangedEvent, UiError,
+    event_names,
 };
 use wasm_bindgen_futures::spawn_local;
 
@@ -52,6 +53,7 @@ pub struct AppUiState {
     pub selected_group: RwSignal<Option<String>>,
     pub group_messages: RwSignal<Vec<GroupMessageInfo>>,
     pub linked_devices: RwSignal<Vec<DeviceInfo>>,
+    pub nearby_peers: RwSignal<Vec<NearbyPeerInfo>>,
     pub transfers: RwSignal<Vec<TransferInfo>>,
     pub transfer_speeds: RwSignal<HashMap<String, LiveSpeed>>,
     pub settings: RwSignal<Settings>,
@@ -81,6 +83,7 @@ impl AppUiState {
             selected_group: RwSignal::new(None),
             group_messages: RwSignal::new(Vec::new()),
             linked_devices: RwSignal::new(Vec::new()),
+            nearby_peers: RwSignal::new(Vec::new()),
             transfers: RwSignal::new(Vec::new()),
             transfer_speeds: RwSignal::new(HashMap::new()),
             settings: RwSignal::new(Settings::default()),
@@ -123,6 +126,7 @@ impl AppUiState {
             self.refresh_contacts().await;
             self.refresh_groups().await;
             self.refresh_linked_devices().await;
+            self.refresh_nearby_peers().await;
             self.refresh_transfers().await;
         });
 
@@ -319,6 +323,21 @@ impl AppUiState {
                 self.refresh_linked_devices().await;
             });
         });
+
+        // 11. LAN Nearby peer discovery updates
+        ipc::listen_event::<Vec<NearbyPeerInfo>, _>(
+            event_names::NEARBY_PEERS_CHANGED,
+            move |peers| {
+                self.nearby_peers.set(peers);
+            },
+        );
+    }
+
+    pub async fn refresh_nearby_peers(self) {
+        match ipc::list_nearby_peers().await {
+            Ok(list) => self.nearby_peers.set(list),
+            Err(err) => self.show_error(err),
+        }
     }
 
     pub async fn refresh_contacts(self) {

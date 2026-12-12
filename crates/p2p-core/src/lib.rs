@@ -18,13 +18,15 @@ pub mod trust;
 
 pub use shared;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::EndpointAddr;
 use iroh::endpoint::{RecvStream, SendStream};
+use iroh_mdns_address_lookup::DiscoveryEvent;
 use rand::Rng;
 use shared::ids::{
     AccountId, BatchId, DeviceId, GroupId, MsgId, PeerId, TicketId, TransferId, new_batch_id,
@@ -32,11 +34,12 @@ use shared::ids::{
 };
 use shared::limits::{
     CAP_APP_E2EE, CAP_FOLDER_TRANSFER, CAP_GROUP_CHAT, CAP_MULTI_DEVICE_SYNC,
-    DEFAULT_MAX_CONCURRENT_TRANSFERS, FILE_BLOCK_SIZE, MAX_DISPLAY_NAME_BYTES, PROTOCOL_VERSION,
+    DEFAULT_MAX_CONCURRENT_TRANSFERS, FILE_BLOCK_SIZE, LAN_NEARBY_TICKET_ID,
+    MAX_DISPLAY_NAME_BYTES, PROTOCOL_VERSION,
 };
 use shared::ui_types::{
-    MessageStatus, PairingRequestInfo, PeerStatus, SafetyNumberInfo, ShortInviteInfo, TicketInfo,
-    TicketOptions, TransferState, TrustLevel,
+    MessageStatus, NearbyPeerInfo, PairingRequestInfo, PeerStatus, SafetyNumberInfo,
+    ShortInviteInfo, TicketInfo, TicketOptions, TransferState, TrustLevel,
 };
 use shared::wire::{
     Ack, AckKind, BatchFileOffer, ByeReason, CancelReason, ChatMsg, CloseCode, ControlMsg,
@@ -44,6 +47,7 @@ use shared::wire::{
     FileResult, FileStreamHeader, FolderOffer, Hello, InnerE2eeMsg, RejectReason, SyncEventPayload,
 };
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
+use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::outbox::{OutboxConfig, flush_peer_outbox};
@@ -64,7 +68,8 @@ use crate::mailbox::{
 };
 use crate::net::codec::{read_file_frame, write_file_frame};
 use crate::net::endpoint::{
-    EndpointConfig, P2pEndpoint, close_connection, endpoint_id_to_peer_id, peer_id_to_endpoint_id,
+    EndpointConfig, P2pEndpoint, close_connection, connection_peer_status, endpoint_id_to_peer_id,
+    peer_id_to_endpoint_id,
 };
 use crate::net::session::{
     PAIRING_APPROVAL_TIMEOUT, PeerSessionHandle, SessionEvent, SessionState,
@@ -127,6 +132,7 @@ pub enum NodeEvent {
     DeviceSyncApplied {
         count: usize,
     },
+    NearbyPeersChanged(Vec<NearbyPeerInfo>),
 }
 
 impl std::fmt::Debug for NodeEvent {
@@ -211,6 +217,10 @@ impl std::fmt::Debug for NodeEvent {
                 .debug_struct("DeviceSyncApplied")
                 .field("count", count)
                 .finish(),
+            Self::NearbyPeersChanged(peers) => f
+                .debug_struct("NearbyPeersChanged")
+                .field("count", &peers.len())
+                .finish(),
         }
     }
 }
@@ -232,6 +242,8 @@ struct NodeInner {
     pending_inner_e2ee: Mutex<HashMap<DeviceId, Vec<InnerE2eeMsg>>>,
     pending_envelopes: Mutex<HashMap<DeviceId, Vec<E2eeEnvelope>>>,
     pending_pairings: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    lan_nearby_enabled: Arc<AtomicBool>,
+    nearby_peers: Mutex<HashMap<PeerId, (String, EndpointAddr)>>,
     session_event_tx: mpsc::Sender<SessionEvent>,
     node_event_tx: mpsc::Sender<NodeEvent>,
     shutdown: CancellationToken,
@@ -328,6 +340,11 @@ impl Node {
         let download_limiter = Arc::new(BandwidthLimiter::from_kbps(
             initial_settings.download_limit_kbps,
         ));
+        let lan_nearby_enabled = Arc::new(AtomicBool::new(initial_settings.lan_nearby_enabled));
+        if initial_settings.lan_nearby_enabled {
+            let initial_name = display_name.read().await.clone();
+            endpoint.set_user_data(Some(&format!("rp2p:{initial_name}")));
+        }
 
         let inner = Arc::new(NodeInner {
             peer_id,
@@ -346,6 +363,8 @@ impl Node {
             pending_inner_e2ee: Mutex::new(HashMap::new()),
             pending_envelopes: Mutex::new(HashMap::new()),
             pending_pairings: Mutex::new(HashMap::new()),
+            lan_nearby_enabled,
+            nearby_peers: Mutex::new(HashMap::new()),
             session_event_tx,
             node_event_tx,
             shutdown,
@@ -370,6 +389,11 @@ impl Node {
 
         // Spawn periodic untrusted mailbox sync loop (active only when a mailbox is attached)
         tokio::spawn(run_mailbox_sync_loop(Arc::clone(&node.inner)));
+
+        // Spawn mDNS LAN Nearby discovery listener (when mDNS is enabled)
+        if node.inner.endpoint.mdns().is_some() {
+            tokio::spawn(run_mdns_nearby_loop(Arc::clone(&node.inner)));
+        }
 
         // Spawn incoming QUIC connection accept loop
         tokio::spawn(run_accept_loop(Arc::clone(&node.inner)));
@@ -405,11 +429,110 @@ impl Node {
     pub async fn set_display_name(&self, name: String) -> Result<(), CoreError> {
         validate_display_name(&name)?;
         *self.inner.display_name.write().await = name.clone();
+        if self.inner.lan_nearby_enabled.load(Ordering::Relaxed) {
+            self.inner
+                .endpoint
+                .set_user_data(Some(&format!("rp2p:{name}")));
+        }
         self.inner
             .store
             .set_setting("display_name".to_owned(), name)
             .await?;
         Ok(())
+    }
+
+    /// Enables or disables LAN Nearby auto-discovery and 1-click ticketless pairing at runtime.
+    pub async fn set_lan_nearby_enabled(&self, enabled: bool) {
+        self.inner
+            .lan_nearby_enabled
+            .store(enabled, Ordering::Relaxed);
+        if enabled {
+            let name = self.inner.display_name.read().await.clone();
+            self.inner
+                .endpoint
+                .set_user_data(Some(&format!("rp2p:{name}")));
+        } else {
+            self.inner.endpoint.set_user_data(None);
+        }
+        emit_nearby_peers_inner(&self.inner).await;
+    }
+
+    /// Lists discovered peers on the local LAN that are not yet in our contacts.
+    pub async fn list_nearby_peers(&self) -> Result<Vec<NearbyPeerInfo>, CoreError> {
+        collect_nearby_peers_inner(&self.inner).await
+    }
+
+    /// Seeds a nearby peer hint (used by deterministic local tests without multicast).
+    pub async fn register_nearby_peer_hint(
+        &self,
+        peer_id: PeerId,
+        display_name: String,
+        addr: EndpointAddr,
+    ) {
+        if peer_id == self.inner.peer_id {
+            return;
+        }
+        self.inner
+            .nearby_peers
+            .lock()
+            .await
+            .insert(peer_id, (sanitize_display_name(&display_name), addr));
+        emit_nearby_peers_inner(&self.inner).await;
+    }
+
+    /// Connects to a discovered LAN Nearby peer and sends a 1-click pairing request without
+    /// requiring a manual pairing ticket. On approval, saves as `TrustLevel::Unverified`.
+    pub async fn pair_nearby_peer(&self, peer_id: PeerId) -> Result<ContactRecord, CoreError> {
+        if !self.inner.lan_nearby_enabled.load(Ordering::Relaxed) {
+            return Err(CoreError::InvalidInput(
+                "LAN Nearby discovery is disabled in settings".to_owned(),
+            ));
+        }
+        if peer_id == self.inner.peer_id {
+            return Err(TrustError::SelfPairing.into());
+        }
+
+        let target_addr = {
+            let guard = self.inner.nearby_peers.lock().await;
+            guard.get(&peer_id).map(|(_, addr)| addr.clone())
+        };
+        let target_addr = match target_addr {
+            Some(addr) => addr,
+            None => EndpointAddr::new(peer_id_to_endpoint_id(&peer_id)?),
+        };
+
+        let conn = self.inner.endpoint.connect(target_addr.clone()).await?;
+        let local_hello = self.build_local_hello().await;
+
+        let ready = perform_outgoing_pairing(conn, local_hello, LAN_NEARBY_TICKET_ID).await?;
+        let remote_name = sanitize_display_name(&ready.remote_hello.display_name);
+        let now_ms = now_unix_ms();
+
+        let contact = ContactRecord {
+            peer_id,
+            display_name: remote_name.clone(),
+            trust: TrustLevel::Unverified,
+            auto_accept_files: false,
+            created_at_ms: now_ms,
+            last_seen_ms: Some(now_ms),
+        };
+        self.inner.store.upsert_contact(contact.clone()).await?;
+
+        let handle = self.ensure_session(peer_id, Some(target_addr)).await;
+        handle.attach_ready(ready).await?;
+
+        let _ = self
+            .inner
+            .node_event_tx
+            .send(NodeEvent::PeerPaired {
+                peer_id,
+                display_name: remote_name,
+            })
+            .await;
+        emit_nearby_peers_inner(&self.inner).await;
+
+        tracing::info!(peer = %short_peer_id(&peer_id), "paired with nearby LAN peer");
+        Ok(contact)
     }
 
     /// Generates a single-use, time-bounded pairing ticket and backend QR SVG (SPEC §9.2).
@@ -2722,14 +2845,17 @@ async fn run_accept_loop(inner: Arc<NodeInner>) {
             }
 
             // Unknown peer: reject immediately unless pairing mode is active (ADR-8, SPEC §9.2)
+            // OR LAN Nearby is enabled and this peer was discovered on the local LAN.
             let now_ms = now_unix_ms();
             let pairing_active = inner_clone
                 .store
                 .has_active_pairing_ticket(now_ms)
                 .await
                 .unwrap_or(false);
+            let lan_nearby_allowed = inner_clone.lan_nearby_enabled.load(Ordering::Relaxed)
+                && inner_clone.nearby_peers.lock().await.contains_key(&remote_peer);
 
-            if !pairing_active {
+            if !pairing_active && !lan_nearby_allowed {
                 tracing::warn!(
                     peer = %short_peer_id(&remote_peer),
                     "rejected connection from unknown peer (no active pairing ticket)"
@@ -2760,18 +2886,35 @@ async fn handle_incoming_pairing(
         }
     };
 
-    let ticket_valid = inner
-        .store
-        .is_pairing_ticket_valid(pairing_stream.ticket_id, now_unix_ms())
-        .await
-        .unwrap_or(false);
-    if !ticket_valid {
-        tracing::warn!(
-            peer = %short_peer_id(&remote_peer),
-            "rejected pairing request with invalid, used, or expired ticket"
-        );
-        pairing_stream.reject().await;
-        return;
+    let is_lan_nearby = pairing_stream.ticket_id == LAN_NEARBY_TICKET_ID;
+    if is_lan_nearby {
+        let nearby_enabled = inner.lan_nearby_enabled.load(Ordering::Relaxed);
+        let is_local_lan = connection_peer_status(&pairing_stream.conn) == PeerStatus::Lan
+            || inner.nearby_peers.lock().await.contains_key(&remote_peer);
+        if !nearby_enabled || !is_local_lan {
+            tracing::warn!(
+                peer = %short_peer_id(&remote_peer),
+                nearby_enabled,
+                is_local_lan,
+                "rejected ticketless LAN nearby pairing request"
+            );
+            pairing_stream.reject().await;
+            return;
+        }
+    } else {
+        let ticket_valid = inner
+            .store
+            .is_pairing_ticket_valid(pairing_stream.ticket_id, now_unix_ms())
+            .await
+            .unwrap_or(false);
+        if !ticket_valid {
+            tracing::warn!(
+                peer = %short_peer_id(&remote_peer),
+                "rejected pairing request with invalid, used, or expired ticket"
+            );
+            pairing_stream.reject().await;
+            return;
+        }
     }
 
     let request_id = to_hex(&new_msg_id());
@@ -2819,16 +2962,18 @@ async fn handle_incoming_pairing(
         return;
     }
 
-    // Atomically consume the one-time ticket (prevents concurrent reuse)
-    let consumed = inner
-        .store
-        .consume_pairing_ticket(pairing_stream.ticket_id, now_unix_ms())
-        .await
-        .unwrap_or(false);
-    if !consumed {
-        tracing::warn!(peer = %short_peer_id(&remote_peer), "pairing ticket already consumed or expired");
-        pairing_stream.reject().await;
-        return;
+    // Atomically consume the one-time ticket (for non-LAN-nearby ticket pairing)
+    if !is_lan_nearby {
+        let consumed = inner
+            .store
+            .consume_pairing_ticket(pairing_stream.ticket_id, now_unix_ms())
+            .await
+            .unwrap_or(false);
+        if !consumed {
+            tracing::warn!(peer = %short_peer_id(&remote_peer), "pairing ticket already consumed or expired");
+            pairing_stream.reject().await;
+            return;
+        }
     }
 
     let now_ms = now_unix_ms();
@@ -2858,6 +3003,7 @@ async fn handle_incoming_pairing(
                     display_name: remote_name,
                 })
                 .await;
+            emit_nearby_peers_inner(&inner).await;
             tracing::info!(peer = %short_peer_id(&remote_peer), "accepted pairing request");
         }
         Err(err) => {
@@ -2894,4 +3040,94 @@ fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+async fn collect_nearby_peers_inner(inner: &NodeInner) -> Result<Vec<NearbyPeerInfo>, CoreError> {
+    if !inner.lan_nearby_enabled.load(Ordering::Relaxed) {
+        return Ok(Vec::new());
+    }
+    let known_contacts: HashSet<PeerId> = inner
+        .store
+        .list_contacts()
+        .await?
+        .into_iter()
+        .map(|c| c.peer_id)
+        .collect();
+    let guard = inner.nearby_peers.lock().await;
+    let mut out: Vec<NearbyPeerInfo> = guard
+        .iter()
+        .filter(|(pid, _)| **pid != inner.peer_id && !known_contacts.contains(*pid))
+        .map(|(pid, (name, _))| NearbyPeerInfo {
+            peer_id: to_hex(pid),
+            short_id: short_peer_id(pid),
+            display_name: name.clone(),
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| a.short_id.cmp(&b.short_id))
+    });
+    Ok(out)
+}
+
+async fn emit_nearby_peers_inner(inner: &NodeInner) {
+    if let Ok(list) = collect_nearby_peers_inner(inner).await {
+        let _ = inner
+            .node_event_tx
+            .send(NodeEvent::NearbyPeersChanged(list))
+            .await;
+    }
+}
+
+async fn run_mdns_nearby_loop(inner: Arc<NodeInner>) {
+    let Some(mdns) = inner.endpoint.mdns().cloned() else {
+        return;
+    };
+    let mut stream = mdns.subscribe().await;
+    loop {
+        tokio::select! {
+            _ = inner.shutdown.cancelled() => return,
+            ev_opt = stream.next() => {
+                let Some(ev) = ev_opt else { return; };
+                match ev {
+                    DiscoveryEvent::Discovered { endpoint_info, .. } => {
+                        let peer_id = endpoint_id_to_peer_id(endpoint_info.endpoint_id);
+                        if peer_id == inner.peer_id {
+                            continue;
+                        }
+                        let raw_user_data = endpoint_info
+                            .data
+                            .user_data()
+                            .map(|u| u.as_ref().to_owned());
+                        let Some(raw) = raw_user_data else {
+                            continue;
+                        };
+                        let Some(name_part) = raw.strip_prefix("rp2p:") else {
+                            continue;
+                        };
+                        let display_name = sanitize_display_name(name_part);
+                        let addr = EndpointAddr::from_parts(
+                            endpoint_info.endpoint_id,
+                            endpoint_info.data.addrs().cloned(),
+                        );
+                        inner
+                            .nearby_peers
+                            .lock()
+                            .await
+                            .insert(peer_id, (display_name, addr));
+                        emit_nearby_peers_inner(&inner).await;
+                    }
+                    DiscoveryEvent::Expired { endpoint_id } => {
+                        let peer_id = endpoint_id_to_peer_id(endpoint_id);
+                        if inner.nearby_peers.lock().await.remove(&peer_id).is_some() {
+                            emit_nearby_peers_inner(&inner).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
 }

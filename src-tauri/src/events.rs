@@ -388,6 +388,11 @@ pub fn spawn_node_event_bridge<R: Runtime>(
                         tracing::warn!(error = %err, "failed to emit device_sync_applied");
                     }
                 }
+                NodeEvent::NearbyPeersChanged(peers) => {
+                    if let Err(err) = app.emit(event_names::NEARBY_PEERS_CHANGED, peers) {
+                        tracing::warn!(error = %err, "failed to emit nearby_peers_changed");
+                    }
+                }
                 NodeEvent::PeerPaired { .. }
                 | NodeEvent::ControlMessage { .. }
                 | NodeEvent::IncomingFileStream { .. } => {}

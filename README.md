@@ -10,7 +10,7 @@
 - **Truyền tệp dung lượng lớn Zero-OOM, thư mục & đa người nhận:** Đọc/ghi luồng 64 KiB (không nạp tệp vào RAM kể cả phía UI/WASM); băm SHA-256 theo block 1 MiB + toàn tệp; tạm dừng/tiếp tục (resume) ở mức block; tệp `.part` + đổi tên nguyên tử; làm sạch tên tệp & đường dẫn tương đối chống path traversal; **truyền cả thư mục** (bỏ qua symlink), **gửi tệp tới nhiều người** (băm 1 lần qua cache, gom theo `batch_id`), và **giới hạn băng thông gửi/nhận tùy chỉnh** trong Cài đặt (Token Bucket hot-reload).
 - **Chat nhóm E2EE & Đồng bộ đa thiết bị:** Tách `AccountId` (khóa Ed25519 gốc) khỏi `DeviceId` (`EndpointId`), lưu bền vững khóa tài khoản & X25519 trong OS keyring; ký/xác minh `DeviceCertificate` & thu hồi thiết bị (`DeviceRevocation`); E2EE tầng ứng dụng bằng **Double Ratchet (X25519 + XChaCha20-Poly1305) + Sender Keys (HMAC-SHA256 + Ed25519)**; hỗ trợ chuyển tiếp tin nhóm trong mô hình hình sao (`A↔B`, `A↔C`) và tích hợp sẵn **Untrusted HTTP Mailbox Server** (`crates/mailbox-server` + `HttpMailbox`) để chat nhóm offline-first & đồng bộ đa thiết bị ngay cả khi người gửi/người nhận tắt máy lệch pha (server chỉ lưu gói tin mã hóa, không đọc được nội dung hay tên nhóm).
 - **Cập nhật tự động & Ký mã ứng dụng:** Tích hợp `tauri-plugin-updater` + `tauri-plugin-process` với xác minh chữ ký Minisign, tự động chặn khởi động lại khi đang có phiên truyền tệp hoạt động, và workflow CI phát hành đa nền tảng ([.github/workflows/release.yml](.github/workflows/release.yml)).
-- **Mạng LAN & Internet:** Một kết nối QUIC duy nhất mỗi cặp peer (`/rustp2p/1`) qua `iroh = 1.6.0` (hole punching + relay dự phòng + tìm thiết bị trong LAN bằng mDNS); ưu tiên stream Control cao hơn stream File để tin nhắn không bị nghẽn khi đang truyền tệp.
+- **Mạng LAN & Internet:** Một kết nối QUIC duy nhất mỗi cặp peer (`/rustp2p/1`) qua `iroh = 1.6.0` (hole punching + relay dự phòng + tìm thiết bị trong LAN bằng mDNS); ưu tiên stream Control cao hơn stream File để tin nhắn không bị nghẽn khi đang truyền tệp; hỗ trợ **Quanh đây (LAN Nearby)** tự hiển thị đồng nghiệp cùng mạng cục bộ (Tên + 8 ký tự ID) và kết bạn 1 chạm không cần copy/dán ticket (có công tắc bật/tắt trong Cài đặt).
 - **Bảo mật & Quyền riêng tư:**
   - Chỉ thiết bị trong danh bạ (đã pairing qua ticket dùng một lần) mới được kết nối.
   - Xác minh danh tính bằng **Safety Number** (30 chữ số + mã QR SVG).
@@ -111,9 +111,8 @@ cargo tauri build
 ## 4. Hướng dẫn sử dụng nhanh
 
 1. **Kết bạn (Pairing):**
-   - Máy A bấm **Ticket của tôi** → tạo ticket (mặc định chỉ chứa `EndpointId` + relay để tránh lộ IP; có thể bật *"Kèm địa chỉ IP trực tiếp"* nếu dùng LAN không có Internet) → sao chép chuỗi ticket hoặc đưa mã QR.
-   - Máy B bấm **Thêm bạn** → dán ticket → bấm **Kết nối & Kết bạn**.
-   - Máy A thấy hộp thoại yêu cầu kết bạn → bấm **Chấp nhận**.
+   - **Qua mạng cục bộ (LAN Nearby — 1 chạm):** Khi 2 máy cùng mạng LAN/Wi-Fi công ty (và bật **Quanh đây (LAN)** trong Cài đặt), máy chưa kết bạn sẽ tự hiện ở mục **Quanh đây (LAN)** trên Sidebar (kèm Tên + 8 ký tự ID). Bấm **Kết nối** → máy kia bấm **Chấp nhận** là nhắn tin/gửi tệp ngay (trạng thái `Unverified`, vẫn có Safety Number để đối chiếu).
+   - **Qua Internet (Ticket dùng 1 lần):** Máy A bấm **Ticket của tôi** → tạo ticket (mặc định chỉ chứa `EndpointId` + relay để tránh lộ IP; có thể bật *"Kèm địa chỉ IP trực tiếp"* nếu dùng LAN không có Internet) → sao chép chuỗi ticket hoặc đưa mã QR. Máy B bấm **Thêm bạn** → dán ticket → bấm **Kết nối & Kết bạn** → Máy A bấm **Chấp nhận**.
 2. **Xác minh bảo mật (Safety Number):**
    - Mở hội thoại với đối tác → bấm **Xác minh bảo mật**.
    - Hai máy so khớp 30 chữ số (hoặc mã QR) qua kênh ngoài; khi trùng khớp bấm **Đã xác minh** (`Verified`).

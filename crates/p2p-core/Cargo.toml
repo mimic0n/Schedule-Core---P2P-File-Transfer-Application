@@ -26,6 +26,7 @@ sha2.workspace = true
 shared.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream = "=0.1.19"
 tokio-util.workspace = true
 tracing.workspace = true
 x25519-dalek.workspace = true

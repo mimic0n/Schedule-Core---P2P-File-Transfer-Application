@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use iroh::address_lookup::UserData;
 use iroh::endpoint::{
     Connection, ConnectionError, IdleTimeout, QuicTransportConfig, VarInt, presets,
 };
@@ -142,6 +143,12 @@ impl P2pEndpoint {
     #[must_use]
     pub fn has_discovery(&self) -> bool {
         self.has_discovery
+    }
+
+    /// Updates the optional `UserData` advertised via mDNS/address lookup (e.g. `rp2p:<name>`).
+    pub fn set_user_data(&self, raw: Option<&str>) {
+        let user_data = raw.and_then(|s| UserData::try_from(s.to_owned()).ok());
+        self.endpoint.set_user_data_for_address_lookup(user_data);
     }
 
     /// Returns a reference to the underlying `iroh::Endpoint`.

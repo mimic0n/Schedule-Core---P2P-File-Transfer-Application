@@ -309,3 +309,84 @@ async fn rejected_pairing_request_does_not_add_contact() {
     bob.node.shutdown().await;
     alice.node.shutdown().await;
 }
+
+#[tokio::test]
+async fn lan_nearby_one_click_pairing_works_and_respects_toggle() {
+    let mut alice = TestNode::spawn("Alice-LAN").await.expect("spawn alice");
+    let bob = TestNode::spawn("Bob-LAN").await.expect("spawn bob");
+
+    let alice_id = alice.node.peer_id();
+    let bob_id = bob.node.peer_id();
+
+    // Seed LAN discovery hint (simulates mDNS discovery on local LAN).
+    bob.node
+        .register_nearby_peer_hint(alice_id, "Alice-LAN".to_owned(), alice.node.endpoint_addr())
+        .await;
+    alice
+        .node
+        .register_nearby_peer_hint(bob_id, "Bob-LAN".to_owned(), bob.node.endpoint_addr())
+        .await;
+
+    let nearby = bob.node.list_nearby_peers().await.expect("list nearby");
+    assert_eq!(nearby.len(), 1);
+    assert_eq!(nearby[0].display_name, "Alice-LAN");
+
+    // 1. When Alice disables LAN Nearby, ticketless pairing must be rejected.
+    alice.node.set_lan_nearby_enabled(false).await;
+    assert!(
+        alice
+            .node
+            .list_nearby_peers()
+            .await
+            .expect("list nearby off")
+            .is_empty()
+    );
+    let rejected = bob.node.pair_nearby_peer(alice_id).await;
+    assert!(
+        rejected.is_err(),
+        "ticketless LAN pairing must fail when receiver disabled LAN Nearby"
+    );
+
+    // 2. Re-enable LAN Nearby on Alice: 1-click pairing without ticket succeeds on approval.
+    alice.node.set_lan_nearby_enabled(true).await;
+    let bob_node = bob.node.clone();
+    let pair_task = tokio::spawn(async move { bob_node.pair_nearby_peer(alice_id).await });
+
+    let req = alice
+        .wait_event(TEST_TIMEOUT, |ev| match ev {
+            NodeEvent::PairingRequest(info) => Some(info),
+            _ => None,
+        })
+        .await
+        .expect("alice receives LAN nearby pairing request");
+    assert_eq!(req.display_name, "Bob-LAN");
+
+    alice
+        .node
+        .respond_pairing(&req.request_id, true)
+        .await
+        .expect("alice accepts LAN nearby pairing");
+
+    let contact = pair_task
+        .await
+        .expect("join pair task")
+        .expect("LAN nearby pairing succeeds");
+    assert_eq!(contact.peer_id, alice_id);
+    assert_eq!(contact.trust, shared::ui_types::TrustLevel::Unverified);
+
+    // After pairing, Alice is no longer listed in Bob's "Nearby (LAN)" unpaired list,
+    // and both sides compute identical Safety Numbers for verification.
+    assert!(
+        bob.node
+            .list_nearby_peers()
+            .await
+            .expect("nearby after pair")
+            .is_empty()
+    );
+    let sn_a = alice.node.get_safety_number(bob_id).await.expect("sn a");
+    let sn_b = bob.node.get_safety_number(alice_id).await.expect("sn b");
+    assert_eq!(sn_a.formatted, sn_b.formatted);
+
+    bob.node.shutdown().await;
+    alice.node.shutdown().await;
+}

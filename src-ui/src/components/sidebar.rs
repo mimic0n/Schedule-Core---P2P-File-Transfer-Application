@@ -196,6 +196,67 @@ pub fn Sidebar() -> impl IntoView {
                     </Show>
                 </div>
 
+                <Show when=move || !state.nearby_peers.get().is_empty()>
+                    <div class="sidebar-section" role="listbox" aria-label="Nearby LAN Peers">
+                        <div class="sidebar-section-label">
+                            {move || state.locale().strings().nearby_heading}
+                        </div>
+                        <For
+                            each=move || state.nearby_peers.get()
+                            key=|p| (p.peer_id.clone(), p.display_name.clone())
+                            children=move |peer| {
+                                let pid = peer.peer_id.clone();
+                                let display_name = peer.display_name.clone();
+                                let short_id = peer.short_id.clone();
+                                let tooltip_title = format!("{display_name} · {short_id}");
+                                let connecting = RwSignal::new(false);
+
+                                view! {
+                                    <button
+                                        type="button"
+                                        role="option"
+                                        title=tooltip_title
+                                        class="sidebar-row contact-item"
+                                        disabled=move || connecting.get()
+                                        on:click=move |_| {
+                                            if connecting.get_untracked() {
+                                                return;
+                                            }
+                                            connecting.set(true);
+                                            let target = pid.clone();
+                                            wasm_bindgen_futures::spawn_local(async move {
+                                                match crate::ipc::pair_nearby_peer(target).await {
+                                                    Ok(contact) => {
+                                                        state.refresh_contacts().await;
+                                                        state.refresh_nearby_peers().await;
+                                                        state.select_peer(contact.peer_id);
+                                                    }
+                                                    Err(err) => state.show_error(err),
+                                                }
+                                                connecting.set(false);
+                                            });
+                                        }
+                                    >
+                                        <span class="sidebar-icon-slot">
+                                            <span class="signal-dot lan"></span>
+                                        </span>
+                                        <span class="sidebar-row-label">
+                                            {display_name} " " <span class="hint-text mono" style="font-size: 11px;">{short_id}</span>
+                                        </span>
+                                        <span class="sidebar-row-meta">
+                                            {move || if connecting.get() {
+                                                state.locale().strings().nearby_connecting
+                                            } else {
+                                                state.locale().strings().btn_nearby_connect
+                                            }}
+                                        </span>
+                                    </button>
+                                }
+                            }
+                        />
+                    </div>
+                </Show>
+
                 <Show when=move || !state.groups.get().is_empty()>
                     <div class="sidebar-section" role="listbox" aria-label="Groups">
                         <div class="sidebar-section-label">

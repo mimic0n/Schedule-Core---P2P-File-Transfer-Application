@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::ui_types::{
     BatchTransferResult, ContactInfo, DeviceInfo, ErrorCode, GroupInfo, GroupMessageInfo,
-    IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, ShortInviteInfo, TicketInfo,
-    TicketOptions, TransferFilter, TransferInfo, UiError, UpdateCheckResult,
+    IdentityInfo, MessageInfo, NearbyPeerInfo, SafetyNumberInfo, Settings, ShortInviteInfo,
+    TicketInfo, TicketOptions, TransferFilter, TransferInfo, UiError, UpdateCheckResult,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -554,4 +554,17 @@ pub async fn revoke_device(device_id: String) -> Result<(), UiError> {
 
 pub async fn sync_from_mailbox() -> Result<usize, UiError> {
     invoke_no_args("sync_from_mailbox").await
+}
+
+pub async fn list_nearby_peers() -> Result<Vec<NearbyPeerInfo>, UiError> {
+    invoke_no_args("list_nearby_peers").await
+}
+
+pub async fn pair_nearby_peer(peer_id: String) -> Result<ContactInfo, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        peer_id: String,
+    }
+    invoke_cmd("pair_nearby_peer", &Args { peer_id }).await
 }

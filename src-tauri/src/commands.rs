@@ -9,8 +9,8 @@ use shared::ids::{GroupId, MsgId, PeerId, TransferId, from_hex, to_hex};
 use shared::limits::MAX_BANDWIDTH_LIMIT_KBPS;
 use shared::ui_types::{
     BatchTransferResult, ContactInfo, DeviceInfo, ErrorCode, GroupInfo, GroupMessageInfo,
-    IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, ShortInviteInfo, TicketInfo,
-    TicketOptions, TransferFilter, TransferInfo, UiError, UpdateCheckResult,
+    IdentityInfo, MessageInfo, NearbyPeerInfo, SafetyNumberInfo, Settings, ShortInviteInfo,
+    TicketInfo, TicketOptions, TransferFilter, TransferInfo, UiError, UpdateCheckResult,
 };
 use tauri::{AppHandle, State};
 
@@ -580,6 +580,10 @@ pub async fn update_settings_impl(state: &AppState, settings: Settings) -> Resul
         .set_bandwidth_limits(settings.upload_limit_kbps, settings.download_limit_kbps);
     state
         .node()
+        .set_lan_nearby_enabled(settings.lan_nearby_enabled)
+        .await;
+    state
+        .node()
         .configure_mailbox_url(settings.mailbox_url.as_deref())
         .await
         .map_err(map_core_err)?;
@@ -1041,6 +1045,28 @@ pub async fn sync_from_mailbox_impl(state: &AppState) -> Result<usize, UiError> 
     Ok(out.sync_events_applied + out.group_messages.len() + out.groups_updated.len())
 }
 
+pub async fn list_nearby_peers_impl(state: &AppState) -> Result<Vec<NearbyPeerInfo>, UiError> {
+    state
+        .node()
+        .list_nearby_peers()
+        .await
+        .map_err(map_core_err)
+}
+
+pub async fn pair_nearby_peer_impl(
+    state: &AppState,
+    peer_id: String,
+) -> Result<ContactInfo, UiError> {
+    let pid = parse_peer_id(&peer_id)?;
+    let rec = state
+        .node()
+        .pair_nearby_peer(pid)
+        .await
+        .map_err(map_core_err)?;
+    let status = state.peer_status(&pid).await;
+    Ok(contact_record_to_info(rec, status, 0))
+}
+
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> Result<UpdateCheckResult, UiError> {
     crate::updater::check_update_impl(&app).await
@@ -1121,4 +1147,17 @@ pub async fn open_transfer_file(
 #[tauri::command]
 pub async fn export_diagnostic_logs(state: State<'_, AppState>) -> Result<String, UiError> {
     export_diagnostic_logs_impl(state.inner()).await
+}
+
+#[tauri::command]
+pub async fn list_nearby_peers(state: State<'_, AppState>) -> Result<Vec<NearbyPeerInfo>, UiError> {
+    list_nearby_peers_impl(state.inner()).await
+}
+
+#[tauri::command]
+pub async fn pair_nearby_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<ContactInfo, UiError> {
+    pair_nearby_peer_impl(state.inner(), peer_id).await
 }
