@@ -186,6 +186,10 @@ pub struct Strings {
     pub modal_my_ticket_include_direct: &'static str,
     pub modal_my_ticket_privacy_warn: &'static str,
     pub modal_my_ticket_regenerate: &'static str,
+    pub short_invite_title: &'static str,
+    pub short_invite_generate: &'static str,
+    pub short_invite_hint: &'static str,
+    pub short_invite_need_mailbox: &'static str,
 
     pub modal_pairing_request_title: &'static str,
     pub modal_pairing_request_body: &'static str,

@@ -109,3 +109,115 @@ async fn three_offline_nodes_exchange_group_invites_and_messages_via_http_mailbo
     }
     server.shutdown();
 }
+
+#[tokio::test]
+async fn short_six_digit_invite_e2e_pairing_burn_after_read_and_zero_plaintext() {
+    let dir =
+        std::env::temp_dir().join(format!("rustp2p_short_invite_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db_path = dir.join("mailbox.db");
+
+    let store = Arc::new(MailboxStore::open(&db_path).expect("open sqlite mailbox"));
+    let bind: SocketAddr = "127.0.0.1:0".parse().expect("parse bind");
+    let server = spawn_mailbox_server(bind, Arc::clone(&store))
+        .await
+        .expect("spawn mailbox server");
+    let url = server.base_url();
+
+    let mut alice = TestNode::spawn("Alice").await.expect("alice");
+    let bob = TestNode::spawn("Bob").await.expect("bob");
+
+    alice
+        .node
+        .configure_mailbox_url(Some(&url))
+        .await
+        .expect("alice mailbox");
+    bob.node
+        .configure_mailbox_url(Some(&url))
+        .await
+        .expect("bob mailbox");
+
+    let invite = alice
+        .node
+        .create_short_invite(p2p_core::shared::ui_types::TicketOptions {
+            include_direct_addrs: true,
+            expires_in_hours: 1,
+        })
+        .await
+        .expect("create short invite");
+    assert_eq!(invite.code.len(), 7);
+    assert_eq!(invite.code.as_bytes()[3], b'-');
+
+    // Proof of zero-plaintext storage: neither mailbox.db nor WAL contains `rp2p1`.
+    for candidate in [&db_path, &dir.join("mailbox.db-wal")] {
+        if let Ok(bytes) = std::fs::read(candidate) {
+            assert!(
+                !bytes.windows(5).any(|w| w == b"rp2p1"),
+                "plaintext ticket leaked into {:?}",
+                candidate
+            );
+        }
+    }
+
+    // Alice auto-approves Bob's incoming pairing request.
+    let alice_node = alice.node.clone();
+    let approve_task = tokio::spawn(async move {
+        while let Some(ev) = alice.events.recv().await {
+            if let p2p_core::NodeEvent::PairingRequest(req) = ev {
+                alice_node
+                    .respond_pairing(&req.request_id, true)
+                    .await
+                    .expect("approve pairing");
+                break;
+            }
+        }
+    });
+
+    // Bob pairs using ONLY the 6-digit short code.
+    let contact = bob
+        .node
+        .add_contact_from_short_code(&invite.code)
+        .await
+        .expect("bob pair via 6-digit code");
+    assert_eq!(contact.peer_id, alice.node.peer_id());
+    approve_task.await.expect("approve task joined");
+
+    // Burn-after-read: reusing the same 6-digit code must fail immediately.
+    let replay = bob.node.add_contact_from_short_code(&invite.code).await;
+    assert!(replay.is_err(), "short invite must be burn-after-read");
+
+    alice.node.shutdown().await;
+    bob.node.shutdown().await;
+    server.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn short_invite_rate_limit_blocks_brute_force() {
+    use p2p_core::mailbox::{HttpMailbox, UntrustedMailbox};
+
+    let store = Arc::new(MailboxStore::open_in_memory().expect("open memory mailbox"));
+    let bind: SocketAddr = "127.0.0.1:0".parse().expect("parse bind");
+    let server = spawn_mailbox_server(bind, Arc::clone(&store))
+        .await
+        .expect("spawn mailbox server");
+    let url = server.base_url();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let client = HttpMailbox::new(&url).expect("http mailbox");
+        for _ in 0..10 {
+            let r = client.claim_short_invite("999999").expect("404 miss");
+            assert!(r.is_none());
+        }
+        client.claim_short_invite("999999")
+    })
+    .await
+    .expect("join blocking");
+
+    let err = res.expect_err("11th attempt must trigger HTTP 429 rate limit");
+    assert!(
+        err.contains("too many failed attempts"),
+        "unexpected error: {err}"
+    );
+    server.shutdown();
+}

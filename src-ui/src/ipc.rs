@@ -10,8 +10,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use shared::ui_types::{
     BatchTransferResult, ContactInfo, DeviceInfo, ErrorCode, GroupInfo, GroupMessageInfo,
-    IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, TicketInfo, TicketOptions,
-    TransferFilter, TransferInfo, UiError, UpdateCheckResult,
+    IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, ShortInviteInfo, TicketInfo,
+    TicketOptions, TransferFilter, TransferInfo, UiError, UpdateCheckResult,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -190,6 +190,15 @@ pub async fn create_ticket(options: TicketOptions) -> Result<TicketInfo, UiError
     invoke_cmd("create_ticket", &Args { options }).await
 }
 
+pub async fn create_short_invite(options: TicketOptions) -> Result<ShortInviteInfo, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        options: TicketOptions,
+    }
+    invoke_cmd("create_short_invite", &Args { options }).await
+}
+
 pub async fn add_contact_from_ticket(ticket: String) -> Result<ContactInfo, UiError> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -197,6 +206,15 @@ pub async fn add_contact_from_ticket(ticket: String) -> Result<ContactInfo, UiEr
         ticket: String,
     }
     invoke_cmd("add_contact_from_ticket", &Args { ticket }).await
+}
+
+pub async fn add_contact_from_short_code(code: String) -> Result<ContactInfo, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        code: String,
+    }
+    invoke_cmd("add_contact_from_short_code", &Args { code }).await
 }
 
 pub async fn respond_pairing(request_id: String, accept: bool) -> Result<(), UiError> {

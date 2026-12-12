@@ -2,7 +2,7 @@
 
 > Tài liệu tổng hợp trực quan toàn bộ quá trình xây dựng và cập nhật mã nguồn của **RustP2P v2** (`crates/shared`, `crates/p2p-core`, `crates/mailbox-server`, `src-tauri`, `src-ui`, CI/CD) từ khởi tạo workspace đến hoàn thiện Giai đoạn 11 và Untrusted HTTP Mailbox Server.
 >
-> **Cập nhật lần cuối:** `2026-12-12 16:26 (+07:00)` · **Commit gần nhất trước đợt sửa:** `653fe45`
+> **Cập nhật lần cuối:** `2026-12-12 19:06 (+07:00)` · **Commit gần nhất trước đợt sửa:** `653fe45`
 
 ---
 
@@ -143,7 +143,26 @@ flowchart TD
 | **Phase 6 — Tauri IPC** | `src-tauri/tests/commands_integration.rs` | 22+ lệnh IPC chạy trực tiếp trên 2 `Node` thật, kiểm tra CSP & capabilities |
 | **Phase 9 — Transfers** | `crates/p2p-core/tests/phase9_transfers.rs` | Giới hạn băng thông (±15%), fan-out 3 node, truyền thư mục lồng nhau |
 | **Phase 11 — Groups & Sync** | `crates/p2p-core/tests/phase11_groups_sync.rs` | Đồng bộ 2 thiết bị, bền vững khóa qua restart, chat nhóm 3 thành viên offline-first, chat nhóm 3 node P2P trực tiếp hình sao không mailbox, kiểm chứng mailbox không chứa plaintext |
-| **Mailbox Server E2E** | `crates/mailbox-server/tests/e2e_mailbox.rs` | 3 node hoàn toàn offline tạo nhóm, trao đổi chứng chỉ và chat E2EE qua HTTP Mailbox Server + SQLite, xác minh không rò rỉ plaintext |
+| **Mailbox Server E2E** | `crates/mailbox-server/tests/e2e_mailbox.rs` | 3 node hoàn toàn offline tạo nhóm, trao đổi chứng chỉ và chat E2EE qua HTTP Mailbox Server + SQLite; kiểm chứng mã mời ngắn 6 số (E2E pairing, zero-plaintext trong `mailbox.db`, burn-after-read, rate limit 429) |
+
+### Mã mời ngắn 6 chữ số (Short 6-Digit Pairing Code — 2026-12-12)
+- **Mục tiêu:** Cho phép 2 người ở xa kết bạn nhanh qua điện thoại / Zalo / SMS bằng mã 6 số ngắn gọn (`482-915`) thay vì copy chuỗi `rp2p1...` dài, mà **không đánh đổi bảo mật zero-knowledge** của Mailbox Server.
+- **Mailbox Server (`crates/mailbox-server/src/lib.rs`):**
+  - Bổ sung bảng SQLite `short_invites (code, salt, nonce, ciphertext, expires_at_ms)` chỉ lưu bản mã mờ đục.
+  - Bổ sung API `POST /v1/invites` (giới hạn TTL `60..=600s`, từ chối ghi đè mã đang hoạt động với `409 Conflict`) và `GET /v1/invites/:code` (**burn-after-read** — xóa ngay dòng khỏi SQLite sau lần lấy thành công đầu tiên).
+  - Bổ sung bộ giới hạn tốc độ chống đoán vét cạn theo IP (`10 lần sai / 60 giây` → trả HTTP `429 Too Many Requests`).
+- **Lõi P2P & Mã hóa (`crates/p2p-core/src/mailbox.rs`, `lib.rs`, `crates/shared/src/ui_types.rs`):**
+  - Bổ sung `ShortInviteInfo`, `UntrustedMailbox::publish_short_invite` / `claim_short_invite` (triển khai trên cả `InMemoryMailbox` và `HttpMailbox`).
+  - Mã hóa `PairingTicket` cục bộ bằng **Argon2id** (`32 MiB`, `2` vòng lặp, salt ngẫu nhiên 16 byte) + **XChaCha20-Poly1305** (nonce 24 byte, AAD gắn với mã 6 số) — **0 phụ thuộc crate mới**.
+  - Bổ sung `Node::create_short_invite` (TTL mặc định 5 phút, định dạng `XXX-XXX`) và `Node::add_contact_from_short_code` (tự chuẩn hóa bỏ dấu `-`/khoảng trắng, giải mã ticket và gọi luồng ghép đôi `PairingRequest` + Safety Number như bình thường).
+- **IPC & UI (`src-tauri`, `src-ui`):**
+  - Thêm lệnh IPC `create_short_invite` & `add_contact_from_short_code`.
+  - Trong `MyTicketModal`: thêm khung **Tạo mã 6 số (5 phút)** hiển thị mã lớn dễ đọc (`XXX-XXX`) + nút Sao chép.
+  - Trong `AddContactModal`: tự động nhận diện người dùng nhập mã 6 số (`482-915` / `482915`) hay chuỗi `rp2p1...` ngay trên cùng một ô nhập (đầy đủ i18n `vi`/`en`).
+
+### Vá lỗi Bảo mật CI (`cargo audit` — 2026-12-12)
+- **Nâng cấp `serde_json` (`Cargo.toml`, `Cargo.lock`):** Ghim `serde_json = "=1.0.157"` (từ `1.0.154`) xử lý triệt để 3 lỗ hổng `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, `RUSTSEC-2026-0659`.
+- **Loại bỏ hoàn toàn `zip 4.6.1` khỏi cây phụ thuộc (`Cargo.toml`, `Cargo.lock`):** Cấu hình `tauri-plugin-updater = { version = "=2.12.0", default-features = false, features = ["rustls-tls", "system-proxy"] }` (tắt feature `zip` vốn chỉ dùng cho bản cập nhật `.zip` cũ, trong khi Tauri v2 dùng `.tar.gz`/NSIS), loại bỏ toàn bộ 6 lỗ hổng bảo mật (`RUSTSEC-2026-0367`, `0368`, `0369` Critical 9.1, `0429`, `0545`, `0548`) → đưa số lỗ hổng `cargo audit` từ **9 về 0**.
 
 ### Gói Nâng cấp Quality of Life (Top 5 QoL Pack — 2026-12-12)
 - **Chat mượt hằng ngày (`src-ui/src/format.rs`, `chat.rs`, `styles.css`):**
@@ -160,10 +179,14 @@ flowchart TD
   - Chủ đề **Tối / Sáng / Theo hệ điều hành** (`Theme::Dark | Light | System` qua `[data-theme="light"]` và `matchMedia`).
   - Phím tắt toàn cục: **`Ctrl+K`** (Quick Search chuyển nhanh liên hệ/nhóm), **`Ctrl+,`** (mở Cài đặt), **`Esc`** (đóng modal).
 
-### Vấn đề gặp phải & Cách khắc phục (Đợt triển khai QoL — 2026-12-12)
+### Vấn đề gặp phải & Cách khắc phục (Đợt triển khai QoL, Vá CI & Mã mời 6 số — 2026-12-12)
 | Vấn đề gặp phải | Nguyên nhân | Cách khắc phục |
 | :--- | :--- | :--- |
-| **`os error 32` khi build `rustp2p-desktop`** (`WebView2Loader.dll` bị khóa) | 3 tiến trình `rustp2p-desktop.exe` đang chạy song song để test cục bộ nên giữ khóa file trong `target/debug/`. | Không tắt ngang tiến trình người dùng đang test; chạy `trunk build --release` (`src-ui/dist`) và kiểm chứng `clippy`/`test` toàn bộ cho `shared`, `p2p-core`, `mailbox-server`, `src-ui`. Khi đóng 3 cửa sổ app thì chạy lại `cargo build -p rustp2p-desktop` sẽ biên dịch bình thường. |
+| **CI `Security Audit & Trunk Build` lỗi (`9 vulnerabilities found`)** | `Cargo.lock` chứa `serde_json 1.0.154` (3 CVE) và `zip 4.6.1` (6 CVE, kéo theo bởi default feature `zip` của `tauri-plugin-updater`). | Nâng `serde_json = "=1.0.157"` và chuyển `tauri-plugin-updater` sang `default-features = false, features = ["rustls-tls", "system-proxy"]`, xóa sạch `zip` khỏi `Cargo.lock`. |
+| **Lỗi biên dịch `rand::RngExt` (`no method named random_range`)** | `rand 0.10.4` tách `random_range` sang trait `rand::RngExt`. | Import bổ sung `use rand::{Rng, RngExt};` trong `crates/p2p-core/src/mailbox.rs`. |
+| **Cảnh báo `clippy::type_complexity` với `-D warnings`** | Trả về tuple 4 phần tử trong `claim_short_invite` và tuple 3 phần tử từ `encrypt_ticket_with_short_code`. | Map trực tiếp sang `ShortInviteDto` trong SQLite `query_row` và tách struct `EncryptedShortInvite`. |
+| **Mở `http://127.0.0.1:8787` trên trình duyệt trả `not found`** | `rustp2p-mailbox` là HTTP API server (chỉ lắng nghe `/health`, `/v1/invites`, `/v1/mailbox/...`, `/v1/certs/...`), không có trang HTML tại `/`. | Dùng `GET /health` để kiểm tra server sống và nhập URL gốc vào `Settings.mailbox_url` (hoặc `RUSTP2P_MAILBOX_URL`) của `rustp2p-desktop.exe`. |
+| **`os error 32` khi build `rustp2p-desktop`** (`WebView2Loader.dll` bị khóa) | 3 tiến trình `rustp2p-desktop.exe` đang chạy song song để test cục bộ nên giữ khóa file trong `target/debug/`. | Không tắt ngang tiến trình người dùng đang test; chạy `trunk build --release` (`src-ui/dist`) và kiểm chứng `clippy`/`test` toàn bộ cho `shared`, `p2p-core`, `mailbox-server`, `src-ui`. Khi đóng các cửa sổ app thì chạy lại `cargo build -p mailbox-server -p rustp2p-desktop`. |
 | **`os error 112` (hết dung lượng ổ C)** khi thử tách `target-check` | Tạo thư mục `target-check` song song nhân đôi dung lượng artifact Rust (~vài GB). | Hủy tác vụ và xóa ngay `target-check` (giải phóng còn trống 7.52 GB), dùng lại `target` sẵn có. |
 | **Chuyển đường dẫn workspace (`Schedule Core` → `Schedule_Core`)** | Thư mục gốc đổi tên để bỏ dấu cách cho MinGW `windres`. | Cập nhật toàn bộ thao tác build/test và đường dẫn tài liệu sang `Schedule_Core`. |
 | **Giữ kích thước gói WASM gọn nhẹ** | Lắng nghe `tauri://drag-enter` / `drag-leave` không cần kéo `serde_json` vào `src-ui`; cần thêm vài feature DOM cho `Theme` & phím tắt. | Dùng `EmptyPayload {}` nhẹ thay vì `serde_json::Value` trong `src-ui/src/state.rs`, chỉ bổ sung 4 feature `web-sys` tối thiểu (`Document`, `Element`, `EventTarget`, `MediaQueryList`). |

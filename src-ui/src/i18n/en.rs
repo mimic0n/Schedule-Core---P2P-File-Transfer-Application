@@ -66,15 +66,19 @@ pub const STRINGS: Strings = Strings {
     tr_failed: "Failed",
     tr_cancelled: "Cancelled",
 
-    modal_add_contact_title: "Add Peer via Ticket",
-    modal_add_contact_hint: "Paste the pairing ticket string (starting with rp2p1...) shared by your peer.",
-    modal_add_contact_placeholder: "rp2p1...",
+    modal_add_contact_title: "Add Peer via Ticket or 6-Digit Code",
+    modal_add_contact_hint: "Paste a pairing ticket (rp2p1...) or enter a 6-digit short code (e.g. 482-915) from your peer.",
+    modal_add_contact_placeholder: "rp2p1... or 482-915",
     modal_add_contact_submit: "Connect & Pair",
 
     modal_my_ticket_title: "My Pairing Ticket",
     modal_my_ticket_include_direct: "Include direct IP addresses (useful on offline LAN)",
     modal_my_ticket_privacy_warn: "Warning: enabling this exposes your local IP addresses in the ticket.",
     modal_my_ticket_regenerate: "Generate New Ticket",
+    short_invite_title: "6-Digit Short Code (easy to read aloud / text)",
+    short_invite_generate: "Generate 6-Digit Code (5m)",
+    short_invite_hint: "Burn-after-read, expires in 5 minutes. Encrypted with Argon2id on Mailbox.",
+    short_invite_need_mailbox: "Configure a Mailbox Server URL in Settings to generate 6-digit codes.",
 
     modal_pairing_request_title: "Incoming Pairing Request",
     modal_pairing_request_body: "The following device wants to pair with you:",

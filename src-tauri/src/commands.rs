@@ -9,8 +9,8 @@ use shared::ids::{GroupId, MsgId, PeerId, TransferId, from_hex, to_hex};
 use shared::limits::MAX_BANDWIDTH_LIMIT_KBPS;
 use shared::ui_types::{
     BatchTransferResult, ContactInfo, DeviceInfo, ErrorCode, GroupInfo, GroupMessageInfo,
-    IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, TicketInfo, TicketOptions,
-    TransferFilter, TransferInfo, UiError, UpdateCheckResult,
+    IdentityInfo, MessageInfo, SafetyNumberInfo, Settings, ShortInviteInfo, TicketInfo,
+    TicketOptions, TransferFilter, TransferInfo, UiError, UpdateCheckResult,
 };
 use tauri::{AppHandle, State};
 
@@ -195,6 +195,17 @@ pub async fn create_ticket_impl(
         .map_err(map_core_err)
 }
 
+pub async fn create_short_invite_impl(
+    state: &AppState,
+    options: TicketOptions,
+) -> Result<ShortInviteInfo, UiError> {
+    state
+        .node()
+        .create_short_invite(options)
+        .await
+        .map_err(map_core_err)
+}
+
 pub async fn add_contact_from_ticket_impl(
     state: &AppState,
     ticket: String,
@@ -202,6 +213,19 @@ pub async fn add_contact_from_ticket_impl(
     let contact = state
         .node()
         .add_contact_from_ticket(&ticket)
+        .await
+        .map_err(map_core_err)?;
+    let status = state.peer_status(&contact.peer_id).await;
+    Ok(contact_record_to_info(contact, status, 0))
+}
+
+pub async fn add_contact_from_short_code_impl(
+    state: &AppState,
+    code: String,
+) -> Result<ContactInfo, UiError> {
+    let contact = state
+        .node()
+        .add_contact_from_short_code(&code)
         .await
         .map_err(map_core_err)?;
     let status = state.peer_status(&contact.peer_id).await;
@@ -737,11 +761,27 @@ pub async fn create_ticket(
 }
 
 #[tauri::command]
+pub async fn create_short_invite(
+    state: State<'_, AppState>,
+    options: Option<TicketOptions>,
+) -> Result<ShortInviteInfo, UiError> {
+    create_short_invite_impl(state.inner(), options.unwrap_or_default()).await
+}
+
+#[tauri::command]
 pub async fn add_contact_from_ticket(
     state: State<'_, AppState>,
     ticket: String,
 ) -> Result<ContactInfo, UiError> {
     add_contact_from_ticket_impl(state.inner(), ticket).await
+}
+
+#[tauri::command]
+pub async fn add_contact_from_short_code(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<ContactInfo, UiError> {
+    add_contact_from_short_code_impl(state.inner(), code).await
 }
 
 #[tauri::command]

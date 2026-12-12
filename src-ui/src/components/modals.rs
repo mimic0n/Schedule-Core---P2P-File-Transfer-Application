@@ -4,7 +4,7 @@
 #![cfg(target_arch = "wasm32")]
 
 use leptos::prelude::*;
-use shared::ui_types::{Language, Theme, TicketInfo, TicketOptions};
+use shared::ui_types::{Language, ShortInviteInfo, Theme, TicketInfo, TicketOptions};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::format::format_bytes;
@@ -203,7 +203,18 @@ fn AddContactModal() -> impl IntoView {
         }
         busy.set(true);
         spawn_local(async move {
-            match ipc::add_contact_from_ticket(raw).await {
+            let digits_only: String = raw
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '-')
+                .collect();
+            let is_short_code =
+                digits_only.len() == 6 && digits_only.bytes().all(|b| b.is_ascii_digit());
+            let res = if is_short_code {
+                ipc::add_contact_from_short_code(raw).await
+            } else {
+                ipc::add_contact_from_ticket(raw).await
+            };
+            match res {
                 Ok(contact) => {
                     state.refresh_contacts().await;
                     state.select_peer(contact.peer_id);
@@ -252,6 +263,9 @@ fn MyTicketModal() -> impl IntoView {
     let include_direct = RwSignal::new(false);
     let ticket_info = RwSignal::new(Option::<TicketInfo>::None);
     let copied = RwSignal::new(false);
+    let short_invite = RwSignal::new(Option::<ShortInviteInfo>::None);
+    let short_busy = RwSignal::new(false);
+    let short_copied = RwSignal::new(false);
 
     let generate = move |direct: bool| {
         copied.set(false);
@@ -265,6 +279,27 @@ fn MyTicketModal() -> impl IntoView {
                 Ok(info) => ticket_info.set(Some(info)),
                 Err(err) => state.show_error(err),
             }
+        });
+    };
+
+    let generate_short = move |_| {
+        if short_busy.get_untracked() {
+            return;
+        }
+        short_busy.set(true);
+        short_copied.set(false);
+        let direct = include_direct.get_untracked();
+        spawn_local(async move {
+            match ipc::create_short_invite(TicketOptions {
+                include_direct_addrs: direct,
+                expires_in_hours: 1,
+            })
+            .await
+            {
+                Ok(info) => short_invite.set(Some(info)),
+                Err(err) => state.show_error(err),
+            }
+            short_busy.set(false);
         });
     };
 
@@ -306,6 +341,65 @@ fn MyTicketModal() -> impl IntoView {
                         <div class="field">
                             <textarea class="input" rows="3" readonly prop:value=info.ticket></textarea>
                         </div>
+
+                        <div class="short-invite-panel">
+                            <div class="short-invite-header">
+                                <strong>{move || state.locale().strings().short_invite_title}</strong>
+                                <button
+                                    class="btn"
+                                    type="button"
+                                    disabled=move || short_busy.get()
+                                    on:click=generate_short
+                                >
+                                    {move || state.locale().strings().short_invite_generate}
+                                </button>
+                            </div>
+                            {move || {
+                                let has_mailbox = state
+                                    .settings
+                                    .get()
+                                    .mailbox_url
+                                    .as_deref()
+                                    .is_some_and(|u| !u.trim().is_empty());
+                                if let Some(si) = short_invite.get() {
+                                    let code_copy = si.code.clone();
+                                    view! {
+                                        <div class="short-code-row">
+                                            <span class="short-code-digits">{si.code}</span>
+                                            <button
+                                                class="btn primary"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    ipc::copy_to_clipboard(code_copy.clone());
+                                                    short_copied.set(true);
+                                                }
+                                            >
+                                                {move || {
+                                                    if short_copied.get() {
+                                                        state.locale().strings().btn_copied
+                                                    } else {
+                                                        state.locale().strings().btn_copy
+                                                    }
+                                                }}
+                                            </button>
+                                        </div>
+                                        <p class="hint-text">{move || state.locale().strings().short_invite_hint}</p>
+                                    }
+                                    .into_any()
+                                } else if !has_mailbox {
+                                    view! {
+                                        <p class="hint-text">{move || state.locale().strings().short_invite_need_mailbox}</p>
+                                    }
+                                    .into_any()
+                                } else {
+                                    view! {
+                                        <p class="hint-text">{move || state.locale().strings().short_invite_hint}</p>
+                                    }
+                                    .into_any()
+                                }
+                            }}
+                        </div>
+
                         <div class="modal-actions">
                             <button
                                 class="btn"

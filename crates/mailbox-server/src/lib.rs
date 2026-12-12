@@ -6,10 +6,11 @@
 //! public signed `DeviceCertificate` blobs in SQLite. The server has zero access to
 //! decryption keys, plaintext messages, or group metadata.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::BASE64;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -20,6 +21,11 @@ use tokio::sync::oneshot;
 
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MIN_SHORT_INVITE_TTL_SECS: u64 = 60;
+const MAX_SHORT_INVITE_TTL_SECS: u64 = 600;
+const MAX_SHORT_INVITE_CIPHERTEXT_BYTES: usize = 8 * 1024;
+const INVITE_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const INVITE_RATE_LIMIT_MAX_MISSES: usize = 10;
 
 /// JSON wire format for depositing/fetching an opaque E2EE mailbox record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,9 +44,33 @@ pub struct DeviceCertDto {
     pub cert_b64: String,
 }
 
-/// Persistent SQLite store for opaque encrypted envelopes and public device certificates.
+/// JSON wire format for creating an encrypted short 6-digit pairing invite.
+///
+/// The server only stores opaque Argon2id+XChaCha20-Poly1305 ciphertext, never plaintext tickets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateShortInviteDto {
+    pub code: String,
+    pub salt_b64: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    pub ttl_secs: u64,
+}
+
+/// JSON wire format returned when claiming a short 6-digit pairing invite (burn-after-read).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShortInviteDto {
+    pub code: String,
+    pub salt_b64: String,
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+    pub expires_at_ms: u64,
+}
+
+/// Persistent SQLite store for opaque encrypted envelopes, public device certificates,
+/// and ephemeral encrypted short pairing invites.
 pub struct MailboxStore {
     conn: Mutex<Connection>,
+    invite_misses: Mutex<HashMap<IpAddr, Vec<Instant>>>,
 }
 
 impl MailboxStore {
@@ -79,11 +109,19 @@ impl MailboxStore {
                  device_hex    TEXT PRIMARY KEY,
                  cert_blob     BLOB NOT NULL,
                  updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS short_invites (
+                 code          TEXT PRIMARY KEY,
+                 salt          BLOB NOT NULL,
+                 nonce         BLOB NOT NULL,
+                 ciphertext    BLOB NOT NULL,
+                 expires_at_ms INTEGER NOT NULL
              );",
         )
         .map_err(|e| format!("init schema: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            invite_misses: Mutex::new(HashMap::new()),
         })
     }
 
@@ -226,6 +264,133 @@ impl MailboxStore {
             cert_b64: BASE64.encode(&b),
         }))
     }
+
+    /// Stores an encrypted short 6-digit pairing invite with a bounded TTL (60..=600s).
+    /// Returns `Err("code already in use")` if an active invite already uses `dto.code`.
+    pub fn create_short_invite(
+        &self,
+        dto: &CreateShortInviteDto,
+        now_ms: u64,
+    ) -> Result<u64, String> {
+        validate_short_code(&dto.code)?;
+        let salt = BASE64
+            .decode(dto.salt_b64.as_bytes())
+            .map_err(|e| format!("invalid base64 salt: {e}"))?;
+        if salt.len() != 16 {
+            return Err("salt must be 16 bytes".to_owned());
+        }
+        let nonce = BASE64
+            .decode(dto.nonce_b64.as_bytes())
+            .map_err(|e| format!("invalid base64 nonce: {e}"))?;
+        if nonce.len() != 24 {
+            return Err("nonce must be 24 bytes".to_owned());
+        }
+        let ciphertext = BASE64
+            .decode(dto.ciphertext_b64.as_bytes())
+            .map_err(|e| format!("invalid base64 ciphertext: {e}"))?;
+        if ciphertext.is_empty() || ciphertext.len() > MAX_SHORT_INVITE_CIPHERTEXT_BYTES {
+            return Err("ciphertext length out of bounds".to_owned());
+        }
+
+        let ttl_secs = dto
+            .ttl_secs
+            .clamp(MIN_SHORT_INVITE_TTL_SECS, MAX_SHORT_INVITE_TTL_SECS);
+        let expires_at_ms = now_ms.saturating_add(ttl_secs.saturating_mul(1000));
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let expires_i64 = i64::try_from(expires_at_ms).unwrap_or(i64::MAX);
+
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_owned())?;
+        // Opportunistically purge expired invites before inserting.
+        let _ = guard.execute(
+            "DELETE FROM short_invites WHERE expires_at_ms <= ?1",
+            params![now_i64],
+        );
+
+        let inserted = guard
+            .execute(
+                "INSERT OR IGNORE INTO short_invites (code, salt, nonce, ciphertext, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&dto.code, salt, nonce, ciphertext, expires_i64],
+            )
+            .map_err(|e| format!("insert short_invite: {e}"))?;
+        if inserted == 0 {
+            return Err("code already in use".to_owned());
+        }
+        Ok(expires_at_ms)
+    }
+
+    /// Atomically fetches and deletes (burn-after-read) an unexpired short invite by its 6-digit code.
+    pub fn claim_short_invite(
+        &self,
+        code: &str,
+        now_ms: u64,
+    ) -> Result<Option<ShortInviteDto>, String> {
+        validate_short_code(code)?;
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| "store mutex poisoned".to_owned())?;
+        let _ = guard.execute(
+            "DELETE FROM short_invites WHERE expires_at_ms <= ?1",
+            params![now_i64],
+        );
+
+        let invite: Option<ShortInviteDto> = guard
+            .query_row(
+                "SELECT salt, nonce, ciphertext, expires_at_ms
+                 FROM short_invites
+                 WHERE code = ?1",
+                params![code],
+                |r| {
+                    let salt: Vec<u8> = r.get(0)?;
+                    let nonce: Vec<u8> = r.get(1)?;
+                    let ciphertext: Vec<u8> = r.get(2)?;
+                    let expires_at: i64 = r.get(3)?;
+                    Ok(ShortInviteDto {
+                        code: code.to_owned(),
+                        salt_b64: BASE64.encode(&salt),
+                        nonce_b64: BASE64.encode(&nonce),
+                        ciphertext_b64: BASE64.encode(&ciphertext),
+                        expires_at_ms: u64::try_from(expires_at).unwrap_or(0),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("query short_invite: {e}"))?;
+
+        let Some(dto) = invite else {
+            return Ok(None);
+        };
+        // Burn-after-read: delete immediately upon claim.
+        let _ = guard.execute("DELETE FROM short_invites WHERE code = ?1", params![code]);
+
+        Ok(Some(dto))
+    }
+
+    /// Returns `true` if `ip` is within the failed-claim rate limit window.
+    pub fn check_invite_rate_limit(&self, ip: IpAddr) -> bool {
+        let Ok(mut map) = self.invite_misses.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let entry = map.entry(ip).or_default();
+        entry.retain(|t| now.duration_since(*t) < INVITE_RATE_LIMIT_WINDOW);
+        entry.len() < INVITE_RATE_LIMIT_MAX_MISSES
+    }
+
+    /// Records a failed short-invite lookup from `ip` for brute-force protection.
+    pub fn record_invite_miss(&self, ip: IpAddr) {
+        if let Ok(mut map) = self.invite_misses.lock() {
+            let now = Instant::now();
+            let entry = map.entry(ip).or_default();
+            entry.retain(|t| now.duration_since(*t) < INVITE_RATE_LIMIT_WINDOW);
+            entry.push(now);
+        }
+    }
 }
 
 /// Handle to a running background [`MailboxServer`].
@@ -271,10 +436,12 @@ pub async fn spawn_mailbox_server(
                 }
                 accept_res = listener.accept() => {
                     match accept_res {
-                        Ok((stream, _peer)) => {
+                        Ok((stream, peer)) => {
                             let store_clone = Arc::clone(&store);
                             tokio::spawn(async move {
-                                if let Err(err) = handle_connection(stream, store_clone).await {
+                                if let Err(err) =
+                                    handle_connection(stream, peer.ip(), store_clone).await
+                                {
                                     tracing::debug!(error = %err, "mailbox connection error");
                                 }
                             });
@@ -294,7 +461,11 @@ pub async fn spawn_mailbox_server(
     })
 }
 
-async fn handle_connection(mut stream: TcpStream, store: Arc<MailboxStore>) -> Result<(), String> {
+async fn handle_connection(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    store: Arc<MailboxStore>,
+) -> Result<(), String> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
@@ -370,7 +541,7 @@ async fn handle_connection(mut stream: TcpStream, store: Arc<MailboxStore>) -> R
     let body = &buf[body_start..body_end];
 
     // 3. Route request.
-    let (status, reason, resp_body) = route_request(&method, &path, body, &store);
+    let (status, reason, resp_body) = route_request(&method, &path, body, peer_ip, &store);
     write_json_response(&mut stream, status, reason, &resp_body).await;
     Ok(())
 }
@@ -379,6 +550,7 @@ fn route_request(
     method: &str,
     path: &str,
     body: &[u8],
+    peer_ip: IpAddr,
     store: &MailboxStore,
 ) -> (u16, &'static str, String) {
     if method == "GET" && path == "/health" {
@@ -440,6 +612,51 @@ fn route_request(
         };
     }
 
+    if method == "POST" && path == "/v1/invites" {
+        return match serde_json::from_slice::<CreateShortInviteDto>(body) {
+            Ok(dto) => match store.create_short_invite(&dto, now_unix_ms()) {
+                Ok(expires_at_ms) => (
+                    201,
+                    "Created",
+                    serde_json::json!({ "ok": true, "expires_at_ms": expires_at_ms }).to_string(),
+                ),
+                Err(err) if err == "code already in use" => (409, "Conflict", json_error(&err)),
+                Err(err) => (400, "Bad Request", json_error(&err)),
+            },
+            Err(err) => (400, "Bad Request", json_error(&err.to_string())),
+        };
+    }
+
+    if method == "GET"
+        && let Some(code) = path.strip_prefix("/v1/invites/")
+    {
+        if !store.check_invite_rate_limit(peer_ip) {
+            return (
+                429,
+                "Too Many Requests",
+                r#"{"error":"rate limit exceeded"}"#.to_owned(),
+            );
+        }
+        return match store.claim_short_invite(code, now_unix_ms()) {
+            Ok(Some(dto)) => match serde_json::to_string(&dto) {
+                Ok(json) => (200, "OK", json),
+                Err(err) => (500, "Internal Server Error", json_error(&err.to_string())),
+            },
+            Ok(None) => {
+                store.record_invite_miss(peer_ip);
+                (
+                    404,
+                    "Not Found",
+                    r#"{"error":"invite not found or expired"}"#.to_owned(),
+                )
+            }
+            Err(err) => {
+                store.record_invite_miss(peer_ip);
+                (400, "Bad Request", json_error(&err))
+            }
+        };
+    }
+
     (404, "Not Found", r#"{"error":"not found"}"#.to_owned())
 }
 
@@ -459,6 +676,13 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 fn validate_hex(raw: &str, expected_len: usize) -> Result<(), String> {
     if raw.len() != expected_len || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("expected {expected_len}-char hex identifier"));
+    }
+    Ok(())
+}
+
+fn validate_short_code(code: &str) -> Result<(), String> {
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("short invite code must be exactly 6 ASCII digits".to_owned());
     }
     Ok(())
 }

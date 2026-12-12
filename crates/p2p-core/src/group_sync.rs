@@ -160,6 +160,10 @@ impl GroupSyncService {
         self.mailbox.read().await.is_some()
     }
 
+    pub async fn mailbox(&self) -> Option<Arc<dyn UntrustedMailbox>> {
+        self.mailbox.read().await.clone()
+    }
+
     /// Publishes our signed public [`DeviceCertificate`] to the attached mailbox so peers can
     /// encrypt offline group invites/messages for us before a direct QUIC session completes.
     pub async fn publish_local_cert_to_mailbox(&self) {

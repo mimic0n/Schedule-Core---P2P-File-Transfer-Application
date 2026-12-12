@@ -35,8 +35,8 @@ use shared::limits::{
     DEFAULT_MAX_CONCURRENT_TRANSFERS, FILE_BLOCK_SIZE, MAX_DISPLAY_NAME_BYTES, PROTOCOL_VERSION,
 };
 use shared::ui_types::{
-    MessageStatus, PairingRequestInfo, PeerStatus, SafetyNumberInfo, TicketInfo, TicketOptions,
-    TransferState, TrustLevel,
+    MessageStatus, PairingRequestInfo, PeerStatus, SafetyNumberInfo, ShortInviteInfo, TicketInfo,
+    TicketOptions, TransferState, TrustLevel,
 };
 use shared::wire::{
     Ack, AckKind, BatchFileOffer, ByeReason, CancelReason, ChatMsg, CloseCode, ControlMsg,
@@ -58,7 +58,10 @@ use crate::files::sanitize::{part_file_path, sanitize_filename, sanitize_relativ
 use crate::files::sender::{SenderTransferSpec, stream_file_blocks_with_limiter};
 use crate::group_sync::{DeviceLinkBundle, GroupSyncService, ProcessedE2eeOutcome};
 use crate::identity::{LocalIdentity, SecretStore};
-use crate::mailbox::{HttpMailbox, UntrustedMailbox};
+use crate::mailbox::{
+    HttpMailbox, UntrustedMailbox, decrypt_ticket_with_short_code, encrypt_ticket_with_short_code,
+    format_short_code, generate_short_code, normalize_short_code,
+};
 use crate::net::codec::{read_file_frame, write_file_frame};
 use crate::net::endpoint::{
     EndpointConfig, P2pEndpoint, close_connection, endpoint_id_to_peer_id, peer_id_to_endpoint_id,
@@ -441,6 +444,91 @@ impl Node {
             qr_svg,
             expires_at_ms,
         })
+    }
+
+    /// Generates a short 6-digit pairing code (`XXX-XXX`, default 5-minute TTL, burn-after-read)
+    /// by encrypting a fresh one-time `PairingTicket` with Argon2id + XChaCha20-Poly1305 and
+    /// uploading only opaque ciphertext to the configured `UntrustedMailbox`.
+    pub async fn create_short_invite(
+        &self,
+        options: TicketOptions,
+    ) -> Result<ShortInviteInfo, CoreError> {
+        let Some(mailbox) = self.inner.group_sync.mailbox().await else {
+            return Err(CoreError::InvalidInput(
+                "Chưa cấu hình Mailbox Server URL trong Cài đặt (cần Mailbox để dùng mã mời ngắn 6 số)"
+                    .to_owned(),
+            ));
+        };
+
+        let ticket_info = self.create_ticket(options).await?;
+        let ticket_str = ticket_info.ticket;
+
+        let (code_digits, expires_at_ms) = tokio::task::spawn_blocking(move || {
+            const DEFAULT_SHORT_INVITE_TTL_SECS: u64 = 300;
+            for _attempt in 0..5 {
+                let code = generate_short_code();
+                let enc = encrypt_ticket_with_short_code(&code, &ticket_str)
+                    .map_err(CoreError::InvalidInput)?;
+                match mailbox.publish_short_invite(
+                    &code,
+                    &enc.salt,
+                    &enc.nonce,
+                    &enc.ciphertext,
+                    DEFAULT_SHORT_INVITE_TTL_SECS,
+                ) {
+                    Ok(exp) => return Ok((code, exp)),
+                    Err(err) if err == "code already in use" => continue,
+                    Err(err) => return Err(CoreError::Net(NetError::StreamIo(err))),
+                }
+            }
+            Err(CoreError::Net(NetError::StreamIo(
+                "failed to allocate unique short invite code".to_owned(),
+            )))
+        })
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("short invite task failed: {e}")))??;
+
+        tracing::info!("published encrypted 6-digit short pairing invite");
+        Ok(ShortInviteInfo {
+            code: format_short_code(&code_digits),
+            expires_at_ms,
+        })
+    }
+
+    /// Claims a 6-digit short pairing code from the configured `UntrustedMailbox`, decrypts the
+    /// underlying `PairingTicket` locally with Argon2id + XChaCha20-Poly1305, and pairs with the peer.
+    pub async fn add_contact_from_short_code(
+        &self,
+        raw_code: &str,
+    ) -> Result<ContactRecord, CoreError> {
+        let Some(code_digits) = normalize_short_code(raw_code) else {
+            return Err(CoreError::InvalidInput(
+                "Mã mời ngắn phải gồm đúng 6 chữ số (ví dụ: 482-915)".to_owned(),
+            ));
+        };
+        let Some(mailbox) = self.inner.group_sync.mailbox().await else {
+            return Err(CoreError::InvalidInput(
+                "Chưa cấu hình Mailbox Server URL trong Cài đặt".to_owned(),
+            ));
+        };
+
+        let ticket_str = tokio::task::spawn_blocking(move || {
+            let record = mailbox
+                .claim_short_invite(&code_digits)
+                .map_err(|e| CoreError::Net(NetError::StreamIo(e)))?
+                .ok_or_else(|| CoreError::Trust(TrustError::TicketExpiredOrUsed))?;
+            decrypt_ticket_with_short_code(
+                &code_digits,
+                &record.salt,
+                &record.nonce,
+                &record.ciphertext,
+            )
+            .map_err(|e| CoreError::Trust(TrustError::InvalidTicket(e)))
+        })
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("claim invite task failed: {e}")))??;
+
+        self.add_contact_from_ticket(&ticket_str).await
     }
 
     /// Connects to a remote peer using their pairing ticket, requests pairing, and on

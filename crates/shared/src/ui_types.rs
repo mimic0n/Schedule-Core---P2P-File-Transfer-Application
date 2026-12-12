@@ -108,6 +108,15 @@ pub struct TicketInfo {
     pub expires_at_ms: u64,
 }
 
+/// Generated short 6-digit pairing invite (formatted `XXX-XXX`, burn-after-read, short TTL).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortInviteInfo {
+    /// Formatted 6-digit code (`XXX-XXX`) to read aloud or send via any channel.
+    pub code: String,
+    /// Unix timestamp in milliseconds when the invite expires on the mailbox server.
+    pub expires_at_ms: u64,
+}
+
 /// Incoming pairing request awaiting user approval.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingRequestInfo {

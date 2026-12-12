@@ -7,11 +7,16 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use argon2::{Algorithm, Argon2, Params, Version};
+use chacha20poly1305::XChaCha20Poly1305;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use data_encoding::BASE64;
+use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 use shared::ids::{DeviceId, EnvelopeId, from_hex, to_hex};
+use zeroize::Zeroizing;
 
 /// Opaque encrypted record stored on an untrusted mailbox/relay node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +27,16 @@ pub struct MailboxRecord {
     pub payload: Vec<u8>,
     pub stored_at_ms: u64,
     pub ttl_ms: u64,
+}
+
+/// Opaque encrypted short-invite record fetched from an untrusted mailbox (burn-after-read).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortInviteRecord {
+    pub code: String,
+    pub salt: [u8; 16],
+    pub nonce: [u8; 24],
+    pub ciphertext: Vec<u8>,
+    pub expires_at_ms: u64,
 }
 
 /// Trait representing an untrusted store-and-forward mailbox (in-memory, LAN relay, or remote).
@@ -43,6 +58,23 @@ pub trait UntrustedMailbox: Send + Sync + std::fmt::Debug {
     fn fetch_cert(&self, _device_id: DeviceId) -> Option<Vec<u8>> {
         None
     }
+
+    /// Publishes an encrypted short 6-digit pairing invite with `ttl_secs` (returns `expires_at_ms`).
+    fn publish_short_invite(
+        &self,
+        _code: &str,
+        _salt: &[u8; 16],
+        _nonce: &[u8; 24],
+        _ciphertext: &[u8],
+        _ttl_secs: u64,
+    ) -> Result<u64, String> {
+        Err("short invites not supported by this mailbox".to_owned())
+    }
+
+    /// Claims (burn-after-read) an encrypted short 6-digit pairing invite.
+    fn claim_short_invite(&self, _code: &str) -> Result<Option<ShortInviteRecord>, String> {
+        Err("short invites not supported by this mailbox".to_owned())
+    }
 }
 
 /// Thread-safe in-memory untrusted mailbox used for offline-first tests and local demos.
@@ -50,6 +82,7 @@ pub trait UntrustedMailbox: Send + Sync + std::fmt::Debug {
 pub struct InMemoryMailbox {
     queues: Mutex<HashMap<DeviceId, Vec<MailboxRecord>>>,
     certs: Mutex<HashMap<DeviceId, Vec<u8>>>,
+    short_invites: Mutex<HashMap<String, ShortInviteRecord>>,
 }
 
 impl InMemoryMailbox {
@@ -110,6 +143,47 @@ impl UntrustedMailbox for InMemoryMailbox {
     fn fetch_cert(&self, device_id: DeviceId) -> Option<Vec<u8>> {
         self.certs.lock().ok()?.get(&device_id).cloned()
     }
+
+    fn publish_short_invite(
+        &self,
+        code: &str,
+        salt: &[u8; 16],
+        nonce: &[u8; 24],
+        ciphertext: &[u8],
+        ttl_secs: u64,
+    ) -> Result<u64, String> {
+        let now_ms = now_unix_ms();
+        let expires_at_ms = now_ms.saturating_add(ttl_secs.clamp(60, 600).saturating_mul(1000));
+        let mut guard = self
+            .short_invites
+            .lock()
+            .map_err(|_| "mailbox mutex poisoned".to_owned())?;
+        guard.retain(|_, rec| rec.expires_at_ms > now_ms);
+        if guard.contains_key(code) {
+            return Err("code already in use".to_owned());
+        }
+        guard.insert(
+            code.to_owned(),
+            ShortInviteRecord {
+                code: code.to_owned(),
+                salt: *salt,
+                nonce: *nonce,
+                ciphertext: ciphertext.to_vec(),
+                expires_at_ms,
+            },
+        );
+        Ok(expires_at_ms)
+    }
+
+    fn claim_short_invite(&self, code: &str) -> Result<Option<ShortInviteRecord>, String> {
+        let now_ms = now_unix_ms();
+        let mut guard = self
+            .short_invites
+            .lock()
+            .map_err(|_| "mailbox mutex poisoned".to_owned())?;
+        guard.retain(|_, rec| rec.expires_at_ms > now_ms);
+        Ok(guard.remove(code))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +199,29 @@ struct MailboxRecordDto {
 struct DeviceCertDto {
     device_id: String,
     cert_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CreateShortInviteDto {
+    code: String,
+    salt_b64: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    ttl_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CreateShortInviteRespDto {
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ShortInviteDto {
+    code: String,
+    salt_b64: String,
+    nonce_b64: String,
+    ciphertext_b64: String,
+    expires_at_ms: u64,
 }
 
 /// HTTP/1.1 client adapter talking to `rustp2p-mailbox` (`crates/mailbox-server`).
@@ -277,4 +374,186 @@ impl UntrustedMailbox for HttpMailbox {
         let dto: DeviceCertDto = serde_json::from_slice(&body).ok()?;
         BASE64.decode(dto.cert_b64.as_bytes()).ok()
     }
+
+    fn publish_short_invite(
+        &self,
+        code: &str,
+        salt: &[u8; 16],
+        nonce: &[u8; 24],
+        ciphertext: &[u8],
+        ttl_secs: u64,
+    ) -> Result<u64, String> {
+        let dto = CreateShortInviteDto {
+            code: code.to_owned(),
+            salt_b64: BASE64.encode(salt),
+            nonce_b64: BASE64.encode(nonce),
+            ciphertext_b64: BASE64.encode(ciphertext),
+            ttl_secs,
+        };
+        let json = serde_json::to_vec(&dto).map_err(|e| format!("serialize invite: {e}"))?;
+        let Some((status, body)) = self.request("POST", "/v1/invites", Some(&json)) else {
+            return Err("failed to reach mailbox server".to_owned());
+        };
+        match status {
+            200 | 201 => {
+                let resp: CreateShortInviteRespDto =
+                    serde_json::from_slice(&body).map_err(|e| format!("parse response: {e}"))?;
+                Ok(resp.expires_at_ms)
+            }
+            409 => Err("code already in use".to_owned()),
+            code_status => Err(format!(
+                "mailbox server rejected invite (HTTP {code_status})"
+            )),
+        }
+    }
+
+    fn claim_short_invite(&self, code: &str) -> Result<Option<ShortInviteRecord>, String> {
+        let path = format!("/v1/invites/{code}");
+        let Some((status, body)) = self.request("GET", &path, None) else {
+            return Err("failed to reach mailbox server".to_owned());
+        };
+        match status {
+            200 => {
+                let dto: ShortInviteDto =
+                    serde_json::from_slice(&body).map_err(|e| format!("parse invite: {e}"))?;
+                let salt_vec = BASE64
+                    .decode(dto.salt_b64.as_bytes())
+                    .map_err(|e| format!("decode salt: {e}"))?;
+                let salt: [u8; 16] = salt_vec
+                    .try_into()
+                    .map_err(|_| "invalid salt length".to_owned())?;
+                let nonce_vec = BASE64
+                    .decode(dto.nonce_b64.as_bytes())
+                    .map_err(|e| format!("decode nonce: {e}"))?;
+                let nonce: [u8; 24] = nonce_vec
+                    .try_into()
+                    .map_err(|_| "invalid nonce length".to_owned())?;
+                let ciphertext = BASE64
+                    .decode(dto.ciphertext_b64.as_bytes())
+                    .map_err(|e| format!("decode ciphertext: {e}"))?;
+                Ok(Some(ShortInviteRecord {
+                    code: dto.code,
+                    salt,
+                    nonce,
+                    ciphertext,
+                    expires_at_ms: dto.expires_at_ms,
+                }))
+            }
+            404 => Ok(None),
+            429 => Err("too many failed attempts; please wait a minute".to_owned()),
+            other => Err(format!("mailbox server error (HTTP {other})")),
+        }
+    }
+}
+
+/// Normalizes a user-entered short invite code (e.g. `"482-915"` or `"482 915"`) into 6 ASCII digits.
+#[must_use]
+pub fn normalize_short_code(raw: &str) -> Option<String> {
+    let digits: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if digits.len() == 6 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
+/// Formats 6 ASCII digits as `XXX-XXX` for human readability.
+#[must_use]
+pub fn format_short_code(digits: &str) -> String {
+    if digits.len() == 6 {
+        format!("{}-{}", &digits[..3], &digits[3..])
+    } else {
+        digits.to_owned()
+    }
+}
+
+/// Generates a CSPRNG 6-digit short invite code (`"000000"`..=`"999999"`).
+#[must_use]
+pub fn generate_short_code() -> String {
+    let n: u32 = rand::rng().random_range(0..1_000_000);
+    format!("{n:06}")
+}
+
+fn derive_short_invite_key(
+    code_digits: &str,
+    salt: &[u8; 16],
+) -> Result<Zeroizing<[u8; 32]>, String> {
+    // Argon2id (32 MiB, 2 iterations, 1 lane): ~30ms interactive UX, high cost for offline brute-force.
+    let params =
+        Params::new(32 * 1024, 2, 1, Some(32)).map_err(|e| format!("argon2 params: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(code_digits.as_bytes(), salt, &mut *key)
+        .map_err(|e| format!("argon2 derive: {e}"))?;
+    Ok(key)
+}
+
+/// Encrypted short-invite bundle produced by [`encrypt_ticket_with_short_code`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncryptedShortInvite {
+    pub salt: [u8; 16],
+    pub nonce: [u8; 24],
+    pub ciphertext: Vec<u8>,
+}
+
+/// Encrypts a `PairingTicket` string using Argon2id + XChaCha20-Poly1305 bound to `code_digits`.
+pub fn encrypt_ticket_with_short_code(
+    code_digits: &str,
+    ticket: &str,
+) -> Result<EncryptedShortInvite, String> {
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    rand::rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut nonce);
+
+    let key = derive_short_invite_key(code_digits, &salt)?;
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let aad = format!("rustp2p-short-invite-v1:{code_digits}");
+    let ciphertext = cipher
+        .encrypt(
+            (&nonce).into(),
+            Payload {
+                msg: ticket.as_bytes(),
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "short invite encryption failed".to_owned())?;
+    Ok(EncryptedShortInvite {
+        salt,
+        nonce,
+        ciphertext,
+    })
+}
+
+/// Decrypts an opaque short-invite ciphertext back into a `PairingTicket` string.
+pub fn decrypt_ticket_with_short_code(
+    code_digits: &str,
+    salt: &[u8; 16],
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+) -> Result<String, String> {
+    let key = derive_short_invite_key(code_digits, salt)?;
+    let cipher = XChaCha20Poly1305::new((&*key).into());
+    let aad = format!("rustp2p-short-invite-v1:{code_digits}");
+    let plaintext = cipher
+        .decrypt(
+            nonce.into(),
+            Payload {
+                msg: ciphertext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "short invite decryption failed".to_owned())?;
+    String::from_utf8(plaintext).map_err(|_| "decrypted invite is not valid UTF-8".to_owned())
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }

@@ -66,15 +66,19 @@ pub const STRINGS: Strings = Strings {
     tr_failed: "Thất bại",
     tr_cancelled: "Đã hủy",
 
-    modal_add_contact_title: "Thêm bạn bằng Ticket",
-    modal_add_contact_hint: "Dán chuỗi ticket (bắt đầu bằng rp2p1...) mà đối tác gửi cho bạn.",
-    modal_add_contact_placeholder: "rp2p1...",
+    modal_add_contact_title: "Thêm bạn bằng Ticket hoặc Mã 6 số",
+    modal_add_contact_hint: "Dán chuỗi ticket (rp2p1...) hoặc nhập mã mời ngắn 6 số (VD: 482-915) từ đối tác.",
+    modal_add_contact_placeholder: "rp2p1... hoặc 482-915",
     modal_add_contact_submit: "Kết nối & Kết bạn",
 
     modal_my_ticket_title: "Ticket kết bạn của tôi",
     modal_my_ticket_include_direct: "Kèm địa chỉ IP trực tiếp (cho mạng LAN nội bộ)",
     modal_my_ticket_privacy_warn: "Cảnh báo: bật tùy chọn này sẽ tiết lộ địa chỉ IP cục bộ trong ticket.",
     modal_my_ticket_regenerate: "Tạo ticket mới",
+    short_invite_title: "Mã mời ngắn 6 số (dễ đọc qua điện thoại/Zalo)",
+    short_invite_generate: "Tạo mã 6 số (5 phút)",
+    short_invite_hint: "Dùng 1 lần, tự hủy sau khi đối tác nhập. Mã hóa E2EE Argon2id trên Mailbox.",
+    short_invite_need_mailbox: "Cần cấu hình Mailbox Server URL trong Cài đặt để tạo mã 6 số.",
 
     modal_pairing_request_title: "Yêu cầu kết bạn mới",
     modal_pairing_request_body: "Thiết bị sau muốn kết bạn với bạn:",

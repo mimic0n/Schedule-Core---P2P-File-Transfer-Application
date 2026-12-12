@@ -17,7 +17,11 @@
   - Khóa Ed25519 và khóa DB SQLCipher lưu trong OS keyring (có fallback mã hóa Argon2id + XChaCha20-Poly1305).
   - Tauri v2 CSP chặt, quyền tối thiểu (`core:default`, `dialog:allow-open`), không cấp quyền đọc/ghi filesystem cho webview.
   - Log xoay vòng hằng ngày (`tracing-appender`) và tính năng **Xuất log chẩn đoán** tự động lọc ticket, chuỗi hex dài và đường dẫn người dùng.
-- **Trải nghiệm desktop:** Đa ngôn ngữ **Tiếng Việt / English** (mặc định theo hệ điều hành), giao diện tối dùng biến CSS, **System Tray** chạy nền khi đóng cửa sổ.
+- **Trải nghiệm desktop & UI hiện đại:**
+  - Đa ngôn ngữ **Tiếng Việt / English** và giao diện **Tối / Sáng / Theo hệ điều hành** (`Dark` / `Light` / `System`) dùng biến CSS.
+  - **Khung chat gọn gàng:** Hiển thị tên thật của thành viên trong chat nhóm; dấu phân cách theo ngày; thời gian và trạng thái (`Pending` / `Sent` / `Delivered` / `Read` / `Retry`) tách bên dưới bong bóng tin nhắn; nút **`...` nổi bên cạnh tin nhắn khi di chuột** cho thao tác **Trả lời (Reply)** và **Sao chép (Copy)**; nút cuộn nhanh xuống cuối hội thoại và tìm kiếm nhanh (**`Ctrl+K`**).
+  - **Thanh thao tác bằng biểu tượng (Icon Toolbar):** Các nút **Gửi tệp**, **Gửi thư mục**, **Gửi nhiều người**, **Gửi tin nhắn** và **Cài đặt** hiển thị bằng icon SVG sắc nét kèm badge tên nổi khi di chuột; hỗ trợ gửi tệp/thư mục và kéo-thả trực tiếp trong cả **chat 1-1 lẫn chat nhóm**.
+  - **System Tray** chạy nền khi đóng cửa sổ.
 
 > **Lưu ý về mô hình mối đe dọa:** RustP2P bảo vệ dữ liệu trên đường truyền (TLS 1.3 / Ed25519) và chống tráo khóa ban đầu (Safety Number), nhưng **không** bảo vệ trước trường hợp máy tính của người dùng đã bị chiếm quyền kiểm soát (compromised host), và **không** che giấu metadata (ai kết nối với ai) trước máy chủ relay.
 
@@ -62,25 +66,24 @@ cargo tauri dev
 ### 3.3 Chạy nhiều instance độc lập trên cùng 1 máy (Alice / Bob / Charlie)
 Dùng biến môi trường `RUSTP2P_PROFILE` để tách riêng thư mục dữ liệu và OS keyring cho mỗi instance.
 
-> **Lưu ý trên Windows:** Không nên chạy nhiều lệnh `cargo tauri dev` cùng lúc trên chung một `CARGO_TARGET_DIR` (sẽ gặp lỗi khóa file `os error 32`). Thay vào đó, hãy **build 1 lần duy nhất** bằng `cargo build -p rustp2p-desktop` (đã bật sẵn `custom-protocol` để nhúng trực tiếp giao diện `src-ui/dist` cục bộ), rồi chạy trực tiếp file `.exe` ở nhiều cửa sổ PowerShell:
+> **Lưu ý trên Windows:** Không nên chạy nhiều lệnh `cargo tauri dev` cùng lúc trên chung một thư mục `target` (sẽ gặp lỗi khóa file `os error 32`). Thay vào đó, hãy **build 1 lần duy nhất** bằng `cargo build -p rustp2p-desktop` (đã bật sẵn `custom-protocol` để nhúng trực tiếp giao diện `src-ui/dist` cục bộ), rồi chạy trực tiếp file `.exe` ở nhiều cửa sổ PowerShell:
 
 ```powershell
 # 1. Tắt các tiến trình cũ (kể cả đang ẩn dưới System Tray) & build 1 lần
 Stop-Process -Name rustp2p-desktop -Force -ErrorAction SilentlyContinue
 $env:OPENSSL_NO_VENDOR='1'; $env:OPENSSL_DIR='C:\Strawberry\c'; $env:OPENSSL_STATIC='1'
-$env:CARGO_TARGET_DIR='C:\Users\Grey\DOWNLO~1\SCHEDU~1\target'
-cd src-ui; trunk build; cd ..
+cd src-ui; trunk build --release; cd ..
 cargo build -p rustp2p-desktop
 
 # 2. Mở 3 cửa sổ PowerShell chạy song song
 # Cửa sổ 1 (Alice)
-$env:RUSTP2P_PROFILE='alice'; & 'C:\Users\Grey\DOWNLO~1\SCHEDU~1\target\debug\rustp2p-desktop.exe'
+$env:RUSTP2P_PROFILE='alice'; .\target\debug\rustp2p-desktop.exe
 
 # Cửa sổ 2 (Bob)
-$env:RUSTP2P_PROFILE='bob'; & 'C:\Users\Grey\DOWNLO~1\SCHEDU~1\target\debug\rustp2p-desktop.exe'
+$env:RUSTP2P_PROFILE='bob'; .\target\debug\rustp2p-desktop.exe
 
 # Cửa sổ 3 (Charlie)
-$env:RUSTP2P_PROFILE='charlie'; & 'C:\Users\Grey\DOWNLO~1\SCHEDU~1\target\debug\rustp2p-desktop.exe'
+$env:RUSTP2P_PROFILE='charlie'; .\target\debug\rustp2p-desktop.exe
 ```
 
 ### 3.4 Chạy Untrusted E2EE Mailbox Server (chat nhóm offline-first)
@@ -88,9 +91,8 @@ Nếu muốn các thành viên nhóm vẫn nhận được lời mời nhóm và
 
 ```powershell
 # 1. Build & chạy Mailbox Server (mặc định lắng nghe tại http://127.0.0.1:8787, lưu DB tại mailbox.db)
-$env:CARGO_TARGET_DIR='C:\Users\Grey\DOWNLO~1\SCHEDU~1\target'
 cargo build -p mailbox-server
-& 'C:\Users\Grey\DOWNLO~1\SCHEDU~1\target\debug\rustp2p-mailbox.exe'
+.\target\debug\rustp2p-mailbox.exe
 ```
 *(Có thể tùy chỉnh bằng `$env:MAILBOX_BIND='0.0.0.0:8787'` và `$env:MAILBOX_DB='mailbox.db'`.)*
 
@@ -115,11 +117,11 @@ cargo tauri build
 2. **Xác minh bảo mật (Safety Number):**
    - Mở hội thoại với đối tác → bấm **Xác minh bảo mật**.
    - Hai máy so khớp 30 chữ số (hoặc mã QR) qua kênh ngoài; khi trùng khớp bấm **Đã xác minh** (`Verified`).
-3. **Nhắn tin & Truyền tệp:**
-   - Nhập tin nhắn (`Enter` gửi, `Shift+Enter` xuống dòng). Nếu đối tác ngoại tuyến, tin lưu vào outbox và tự gửi khi trực tuyến.
-   - Bấm **Đính kèm tệp** hoặc kéo-thả tệp trực tiếp vào cửa sổ để gửi. Dùng **Tạm dừng / Tiếp tục / Hủy** và **Mở thư mục** ngay tại khay truyền tệp.
-4. **Cài đặt & Xuất log chẩn đoán:**
-   - Bấm **Cài đặt** ở góc trên bên trái để đổi tên hiển thị, thư mục tải xuống, bật/tắt mDNS, ngôn ngữ (`Theo hệ điều hành` / `Tiếng Việt` / `English`), số tệp truyền song song, thời hạn dọn `.part` mồ côi, chế độ thu nhỏ xuống khay hệ thống, và bấm **Xuất log chẩn đoán** để tạo tệp log đã lọc dữ liệu nhạy cảm.
+3. **Nhắn tin, Chat nhóm & Truyền tệp:**
+   - Nhập tin nhắn (`Enter` gửi, `Shift+Enter` xuống dòng; bấm nút biểu tượng gửi hoặc `Ctrl+K` để tìm nhanh liên hệ/nhóm). Di chuột vào tin nhắn và bấm nút **`...`** bên cạnh để **Trả lời (Reply)** hoặc **Sao chép (Copy)**. Nếu đối tác ngoại tuyến, tin lưu vào outbox và tự gửi khi trực tuyến.
+   - Bấm biểu tượng **Đính kèm tệp** / **Gửi thư mục** / **Gửi nhiều người** (di chuột vào icon để xem tên chức năng) hoặc kéo-thả tệp/thư mục trực tiếp vào cửa sổ trong cả **chat 1-1** và **chat nhóm**. Dùng **Tạm dừng / Tiếp tục / Hủy** và **Mở thư mục** ngay tại khay truyền tệp.
+4. **Cài đặt, Giao diện & Xuất log chẩn đoán:**
+   - Bấm biểu tượng bánh răng (**Cài đặt**) ở góc trên bên trái để đổi tên hiển thị, thư mục tải xuống, bật/tắt mDNS, ngôn ngữ (`Theo hệ điều hành` / `Tiếng Việt` / `English`), giao diện (`Tối` / `Sáng` / `Theo hệ điều hành`), giới hạn băng thông gửi/nhận, địa chỉ **Mailbox Server**, số tệp truyền song song, thời hạn dọn `.part` mồ côi, chế độ thu nhỏ xuống khay hệ thống, kiểm tra cập nhật và bấm **Xuất log chẩn đoán** để tạo tệp log đã lọc dữ liệu nhạy cảm.
 
 ---
 
@@ -139,4 +141,5 @@ cargo test --workspace
 - [x] **Giai đoạn 9:** Truyền cả thư mục, gửi tệp tới nhiều người (fan-out băm 1 lần), và giới hạn băng thông gửi/nhận tùy chỉnh trong UI.
 - [x] **Giai đoạn 10:** Cập nhật tự động (`tauri-plugin-updater` + `tauri-plugin-process`) kèm bảo vệ phiên truyền tệp và workflow ký mã/phát hành `.github/workflows/release.yml`.
 - [x] **Giai đoạn 11 & Untrusted Mailbox Server:** Tách `AccountId`/`DeviceId` lưu bền vững trong keyring, E2EE tầng ứng dụng (Double Ratchet + Sender Keys), chat nhóm offline-first (tự kết nối lại qua discovery, chuyển tiếp topo hình sao), đồng bộ đa thiết bị, UI quản lý nhóm/thiết bị liên kết, và **Untrusted HTTP Mailbox Server** (`crates/mailbox-server` + `HttpMailbox` + cấu hình `mailbox_url` trong Cài đặt).
+- [x] **Hoàn thiện UX/UI (QoL Pack):** Giao diện Tối/Sáng/Hệ thống, tên hiển thị thành viên trong chat nhóm, tách thời gian/trạng thái xuống dưới bong bóng tin nhắn, menu `...` nổi khi di chuột (Reply/Copy), gửi tệp/thư mục & kéo-thả trong chat nhóm, thanh nút icon SVG kèm tooltip badge nổi và tìm kiếm nhanh `Ctrl+K`.
 - [ ] **Trước khi phát hành chính thức:** Điền `plugins.updater.pubkey` thật (`cargo tauri signer generate`) và cấu hình GitHub Secrets ký mã cho workflow `.github/workflows/release.yml`.
