@@ -516,14 +516,47 @@ pub async fn list_groups() -> Result<Vec<GroupInfo>, UiError> {
     invoke_no_args("list_groups").await
 }
 
-pub async fn send_group_message(group_id: String, body: String) -> Result<String, UiError> {
+pub async fn send_group_message(
+    group_id: String,
+    body: String,
+    reply_to: Option<String>,
+) -> Result<String, UiError> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
     struct Args {
         group_id: String,
         body: String,
+        reply_to: Option<String>,
     }
-    invoke_cmd("send_group_message", &Args { group_id, body }).await
+    invoke_cmd(
+        "send_group_message",
+        &Args {
+            group_id,
+            body,
+            reply_to,
+        },
+    )
+    .await
+}
+
+pub async fn delete_message(peer_id: String, msg_id: String) -> Result<bool, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        peer_id: String,
+        msg_id: String,
+    }
+    invoke_cmd("delete_message", &Args { peer_id, msg_id }).await
+}
+
+pub async fn delete_group_message(group_id: String, msg_id: String) -> Result<bool, UiError> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args {
+        group_id: String,
+        msg_id: String,
+    }
+    invoke_cmd("delete_group_message", &Args { group_id, msg_id }).await
 }
 
 pub async fn list_group_messages(
@@ -558,6 +591,10 @@ pub async fn sync_from_mailbox() -> Result<usize, UiError> {
 
 pub async fn list_nearby_peers() -> Result<Vec<NearbyPeerInfo>, UiError> {
     invoke_no_args("list_nearby_peers").await
+}
+
+pub async fn rescan_nearby_peers() -> Result<Vec<NearbyPeerInfo>, UiError> {
+    invoke_no_args("rescan_nearby_peers").await
 }
 
 pub async fn pair_nearby_peer(peer_id: String) -> Result<ContactInfo, UiError> {

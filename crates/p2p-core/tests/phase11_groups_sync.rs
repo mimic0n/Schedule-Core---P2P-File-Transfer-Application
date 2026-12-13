@@ -261,6 +261,99 @@ async fn offline_first_e2ee_group_chat_with_three_members_and_untrusted_mailbox(
 }
 
 #[tokio::test]
+async fn group_reply_to_and_message_deletion_work_end_to_end() {
+    let mailbox = Arc::new(InMemoryMailbox::new());
+    let alice = TestNode::spawn("Alice").await.expect("alice");
+    let bob = TestNode::spawn("Bob").await.expect("bob");
+
+    alice.node.attach_mailbox(mailbox.clone()).await;
+    bob.node.attach_mailbox(mailbox.clone()).await;
+
+    let group = alice
+        .node
+        .create_group("Reply & Delete Group".to_owned(), vec![bob.node.peer_id()])
+        .await
+        .expect("create group");
+
+    let m1 = alice
+        .node
+        .send_group_message(group.group_id, "Original message".to_owned())
+        .await
+        .expect("alice send");
+    let _ = bob.node.sync_from_mailbox().await.expect("bob sync 1");
+
+    let m2 = bob
+        .node
+        .send_group_message_with_reply(group.group_id, "Replying to original".to_owned(), Some(m1))
+        .await
+        .expect("bob reply");
+    let _ = alice.node.sync_from_mailbox().await.expect("alice sync 2");
+
+    let alice_msgs = alice
+        .node
+        .list_group_messages(group.group_id, 50)
+        .await
+        .expect("list group msgs");
+    assert_eq!(alice_msgs.len(), 2);
+    assert_eq!(alice_msgs[0].msg_id, m1);
+    assert_eq!(alice_msgs[0].reply_to, None);
+    assert_eq!(alice_msgs[1].msg_id, m2);
+    assert_eq!(alice_msgs[1].reply_to, Some(m1));
+
+    // Delete m1 in group chat on Alice's side.
+    assert!(
+        alice
+            .node
+            .delete_group_message(group.group_id, m1)
+            .await
+            .expect("delete group msg")
+    );
+    let remaining = alice
+        .node
+        .list_group_messages(group.group_id, 50)
+        .await
+        .expect("list remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].msg_id, m2);
+
+    // Direct message delete_message also removes from messages + outbox.
+    alice
+        .node
+        .store()
+        .upsert_contact(p2p_core::store::ContactRecord {
+            peer_id: bob.node.peer_id(),
+            display_name: "Bob".to_owned(),
+            trust: shared::ui_types::TrustLevel::Unverified,
+            auto_accept_files: false,
+            created_at_ms: 1,
+            last_seen_ms: None,
+        })
+        .await
+        .expect("upsert contact");
+    let dm_id = alice
+        .node
+        .send_message(bob.node.peer_id(), "Temp DM".to_owned(), None)
+        .await
+        .expect("send dm");
+    assert!(
+        alice
+            .node
+            .delete_message(bob.node.peer_id(), dm_id)
+            .await
+            .expect("delete dm")
+    );
+    let dm_list = alice
+        .node
+        .list_messages(bob.node.peer_id(), None, 20)
+        .await
+        .expect("list dm");
+    assert!(dm_list.is_empty());
+
+    alice.node.shutdown().await;
+    bob.node.shutdown().await;
+}
+
+#[tokio::test]
 async fn account_and_device_x25519_keys_persist_across_node_restarts() {
     use p2p_core::identity::{InMemorySecretStore, LocalIdentity};
     use p2p_core::net::endpoint::EndpointConfig;

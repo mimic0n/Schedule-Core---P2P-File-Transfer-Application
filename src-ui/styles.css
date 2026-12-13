@@ -1043,6 +1043,14 @@ select:focus-visible {
   background: var(--bg-raised);
 }
 
+.msg-menu-item.danger {
+  color: var(--danger, #e5534b);
+}
+
+.msg-menu-item.danger:hover {
+  background: rgba(229, 83, 75, 0.12);
+}
+
 .scroll-bottom-btn {
   align-self: flex-end;
   position: sticky;

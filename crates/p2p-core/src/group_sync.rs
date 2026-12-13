@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::SigningKey;
 use shared::hlc::Hlc;
 use shared::ids::{
-    AccountId, DeviceId, GroupId, new_envelope_id, new_event_id, new_group_id, new_msg_id, to_hex,
+    AccountId, DeviceId, GroupId, MsgId, new_envelope_id, new_event_id, new_group_id, new_msg_id,
+    to_hex,
 };
 use shared::limits::{MAX_CHAT_BODY_BYTES, MAX_GROUP_MEMBERS, MAX_GROUP_NAME_BYTES};
 use shared::ui_types::{MessageStatus, TrustLevel};
@@ -548,6 +549,37 @@ impl GroupSyncService {
         Ok(payloads)
     }
 
+    const GROUP_REPLY_MAGIC: &'static [u8; 4] = b"\x00RP\x01";
+
+    fn encode_group_plaintext(body: &str, reply_to: Option<MsgId>) -> Vec<u8> {
+        match reply_to {
+            Some(rid) => {
+                let mut out = Vec::with_capacity(4 + 16 + body.len());
+                out.extend_from_slice(Self::GROUP_REPLY_MAGIC);
+                out.extend_from_slice(&rid);
+                out.extend_from_slice(body.as_bytes());
+                out
+            }
+            None => body.as_bytes().to_vec(),
+        }
+    }
+
+    fn decode_group_plaintext(plaintext: Vec<u8>) -> Result<(String, Option<MsgId>), CoreError> {
+        if plaintext.len() >= 20 && &plaintext[..4] == Self::GROUP_REPLY_MAGIC {
+            let mut rid = [0u8; 16];
+            rid.copy_from_slice(&plaintext[4..20]);
+            let body = String::from_utf8(plaintext[20..].to_vec()).map_err(|_| {
+                CoreError::InvalidInput("group message body is not valid UTF-8".to_owned())
+            })?;
+            Ok((body, Some(rid)))
+        } else {
+            let body = String::from_utf8(plaintext).map_err(|_| {
+                CoreError::InvalidInput("group message body is not valid UTF-8".to_owned())
+            })?;
+            Ok((body, None))
+        }
+    }
+
     /// Persists an outgoing group message locally, encrypts & signs a [`GroupEnvelope`] using
     /// our Sender Key, and prepares per-member payloads (`SenderKeyDist` at the pre-encryption
     /// `chain_index` + `GroupMsg`) so recipients who missed earlier messages or keys can still
@@ -556,6 +588,7 @@ impl GroupSyncService {
         &self,
         group_id: GroupId,
         body: String,
+        reply_to: Option<MsgId>,
         hlc: Hlc,
     ) -> Result<
         (
@@ -585,6 +618,7 @@ impl GroupSyncService {
             from_me: true,
             hlc,
             body: body.clone(),
+            reply_to,
             created_at_ms: now,
         };
         self.store
@@ -607,7 +641,8 @@ impl GroupSyncService {
         };
 
         let signing_key = SigningKey::from_bytes(&self.local_signing_seed);
-        let group_env = sk_state.encrypt_and_sign(&signing_key, msg_id, hlc, body.as_bytes())?;
+        let wire_plaintext = Self::encode_group_plaintext(&body, reply_to);
+        let group_env = sk_state.encrypt_and_sign(&signing_key, msg_id, hlc, &wire_plaintext)?;
         self.persist_sender_key(sk_state).await?;
         drop(guard);
 
@@ -655,9 +690,7 @@ impl GroupSyncService {
         self.persist_sender_key(sk_state).await?;
         drop(guard);
 
-        let body = String::from_utf8(plaintext).map_err(|_| {
-            CoreError::InvalidInput("group message body is not valid UTF-8".to_owned())
-        })?;
+        let (body, reply_to) = Self::decode_group_plaintext(plaintext)?;
         let rec = GroupMessageRecord {
             group_id: env.group_id,
             msg_id: env.msg_id,
@@ -665,6 +698,7 @@ impl GroupSyncService {
             from_me: env.sender_device_id == self.local_device_id,
             hlc: env.hlc,
             body,
+            reply_to,
             created_at_ms: now_unix_ms(),
         };
         let inserted = self

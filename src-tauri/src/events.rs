@@ -227,6 +227,7 @@ pub fn group_message_record_to_info(rec: GroupMessageRecord) -> GroupMessageInfo
         from_me: rec.from_me,
         hlc: rec.hlc,
         body: rec.body,
+        reply_to: rec.reply_to.map(|id| to_hex(&id)),
         created_at_ms: rec.created_at_ms,
     }
 }

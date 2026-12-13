@@ -23,6 +23,7 @@ const MIGRATION_0001_INIT: &str = include_str!("migrations/0001_init.sql");
 const MIGRATION_0002_TRANSFER_GROUPS: &str = include_str!("migrations/0002_transfer_groups.sql");
 const MIGRATION_0003_GROUPS_AND_DEVICES: &str =
     include_str!("migrations/0003_groups_and_devices.sql");
+const MIGRATION_0004_GROUP_REPLY_TO: &str = include_str!("migrations/0004_group_reply_to.sql");
 
 /// Stored contact row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,7 @@ pub struct GroupMessageRecord {
     pub from_me: bool,
     pub hlc: Hlc,
     pub body: String,
+    pub reply_to: Option<MsgId>,
     pub created_at_ms: u64,
 }
 
@@ -969,6 +971,24 @@ impl Store {
         .await
     }
 
+    /// Deletes a direct chat message locally (and removes any pending outbox entry for it).
+    pub async fn delete_message(&self, peer_id: PeerId, msg_id: MsgId) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            let tx = conn.transaction()?;
+            let _ = tx.execute(
+                "DELETE FROM outbox WHERE peer_id = ?1 AND msg_id = ?2",
+                params![peer_id.as_slice(), msg_id.as_slice()],
+            )?;
+            let changed = tx.execute(
+                "DELETE FROM messages WHERE peer_id = ?1 AND msg_id = ?2",
+                params![peer_id.as_slice(), msg_id.as_slice()],
+            )?;
+            tx.commit()?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     // -------------------------------------------------------------------------
     // Transfers & Transfer Blocks
     // -------------------------------------------------------------------------
@@ -1421,10 +1441,11 @@ impl Store {
         msg: GroupMessageRecord,
     ) -> Result<bool, StoreError> {
         self.with_conn(move |conn| {
+            let reply_slice = msg.reply_to.as_ref().map(<[u8; 16]>::as_slice);
             let changed = conn.execute(
                 "INSERT OR IGNORE INTO group_messages
-                    (group_id, msg_id, sender_device_id, from_me, hlc_wall_ms, hlc_counter, body, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (group_id, msg_id, sender_device_id, from_me, hlc_wall_ms, hlc_counter, body, reply_to, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     msg.group_id.as_slice(),
                     msg.msg_id.as_slice(),
@@ -1433,8 +1454,25 @@ impl Store {
                     u64_to_i64(msg.hlc.wall_ms)?,
                     i64::from(msg.hlc.counter),
                     msg.body,
+                    reply_slice,
                     u64_to_i64(msg.created_at_ms)?,
                 ],
+            )?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Deletes a group chat message locally from `group_messages`.
+    pub async fn delete_group_message(
+        &self,
+        group_id: GroupId,
+        msg_id: MsgId,
+    ) -> Result<bool, StoreError> {
+        self.with_conn(move |conn| {
+            let changed = conn.execute(
+                "DELETE FROM group_messages WHERE group_id = ?1 AND msg_id = ?2",
+                params![group_id.as_slice(), msg_id.as_slice()],
             )?;
             Ok(changed > 0)
         })
@@ -1448,27 +1486,28 @@ impl Store {
     ) -> Result<Vec<GroupMessageRecord>, StoreError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT group_id, msg_id, sender_device_id, from_me, hlc_wall_ms, hlc_counter, body, created_at_ms
+                "SELECT group_id, msg_id, sender_device_id, from_me, hlc_wall_ms, hlc_counter, body, reply_to, created_at_ms
                  FROM group_messages
                  WHERE group_id = ?1
                  ORDER BY hlc_wall_ms DESC, hlc_counter DESC, msg_id DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![group_id.as_slice(), i64::from(limit)], |r| {
-                Ok((
-                    r.get::<_, Vec<u8>>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
-                ))
-            })?;
+            let mut rows = stmt.query(params![group_id.as_slice(), i64::from(limit)])?;
             let mut out = Vec::new();
-            for item in rows {
-                let (gid, mid, sender, from_me, wall, cnt, body, created) = item?;
+            while let Some(r) = rows.next()? {
+                let gid: Vec<u8> = r.get(0)?;
+                let mid: Vec<u8> = r.get(1)?;
+                let sender: Vec<u8> = r.get(2)?;
+                let from_me: i64 = r.get(3)?;
+                let wall: i64 = r.get(4)?;
+                let cnt: i64 = r.get(5)?;
+                let body: String = r.get(6)?;
+                let reply_raw: Option<Vec<u8>> = r.get(7)?;
+                let created: i64 = r.get(8)?;
+                let reply_to = match reply_raw {
+                    Some(raw) => Some(slice_to_fixed::<16>(&raw, "group_messages.reply_to")?),
+                    None => None,
+                };
                 out.push(GroupMessageRecord {
                     group_id: slice_to_fixed::<16>(&gid, "group_messages.group_id")?,
                     msg_id: slice_to_fixed::<16>(&mid, "group_messages.msg_id")?,
@@ -1482,6 +1521,7 @@ impl Store {
                         i64_to_u32(cnt, "group_messages.hlc_counter")?,
                     ),
                     body,
+                    reply_to,
                     created_at_ms: i64_to_u64(created, "group_messages.created_at_ms")?,
                 });
             }
@@ -1590,6 +1630,7 @@ fn configure_and_migrate(
         M::up(MIGRATION_0001_INIT),
         M::up(MIGRATION_0002_TRANSFER_GROUPS),
         M::up(MIGRATION_0003_GROUPS_AND_DEVICES),
+        M::up(MIGRATION_0004_GROUP_REPLY_TO),
     ]);
     migrations.to_latest(conn)?;
     Ok(())

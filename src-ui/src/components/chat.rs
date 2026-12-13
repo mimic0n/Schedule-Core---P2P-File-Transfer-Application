@@ -5,7 +5,7 @@
 
 use leptos::ev::{KeyboardEvent, MouseEvent};
 use leptos::prelude::*;
-use shared::ui_types::{MessageInfo, MessageStatus, PeerStatus, TrustLevel};
+use shared::ui_types::{GroupMessageInfo, MessageInfo, MessageStatus, PeerStatus, TrustLevel};
 use wasm_bindgen_futures::spawn_local;
 
 use crate::components::icons::{
@@ -157,6 +157,7 @@ pub fn ChatPane() -> impl IntoView {
     let state = expect_context::<AppUiState>();
     let draft = RwSignal::new(String::new());
     let replying_to = RwSignal::new(Option::<MessageInfo>::None);
+    let group_replying_to = RwSignal::new(Option::<GroupMessageInfo>::None);
     let open_menu_id = RwSignal::new(Option::<String>::None);
     let stream_ref = NodeRef::<leptos::html::Section>::new();
     let direct_composer_ref = NodeRef::<leptos::html::Textarea>::new();
@@ -181,6 +182,14 @@ pub fn ChatPane() -> impl IntoView {
             show_scroll_bottom.set(false);
         }
     };
+
+    // Reset active reply draft when switching conversations.
+    Effect::new(move |_| {
+        let _peer = state.selected_peer.get();
+        let _group = state.selected_group.get();
+        replying_to.set(None);
+        group_replying_to.set(None);
+    });
 
     // Smart auto-scroll: jump to bottom when new messages arrive if user is near bottom.
     Effect::new(move |_| {
@@ -223,9 +232,11 @@ pub fn ChatPane() -> impl IntoView {
         }
         if let Some(group_id) = state.selected_group.get_untracked() {
             let to_send = trimmed.to_owned();
+            let reply_id = group_replying_to.get_untracked().map(|m| m.msg_id);
             draft.set(String::new());
+            group_replying_to.set(None);
             spawn_local(async move {
-                match ipc::send_group_message(group_id.clone(), to_send).await {
+                match ipc::send_group_message(group_id.clone(), to_send, reply_id).await {
                     Ok(_) => {
                         if let Ok(msgs) = ipc::list_group_messages(group_id, 100).await {
                             state.group_messages.set(msgs);
@@ -476,8 +487,8 @@ pub fn ChatPane() -> impl IntoView {
                                     {move || {
                                         let all_msgs = state.group_messages.get();
                                         let mut prev_day = String::new();
-                                        let items: Vec<(Option<String>, shared::ui_types::GroupMessageInfo)> = all_msgs
-                                            .into_iter()
+                                        let items: Vec<(Option<String>, Option<String>, GroupMessageInfo)> = all_msgs
+                                            .iter()
                                             .map(|m| {
                                                 let day = format_day_label(m.created_at_ms);
                                                 let day_sep = if day != prev_day {
@@ -486,13 +497,19 @@ pub fn ChatPane() -> impl IntoView {
                                                 } else {
                                                     None
                                                 };
-                                                (day_sep, m)
+                                                let reply_snippet = m.reply_to.as_ref().and_then(|rid| {
+                                                    all_msgs
+                                                        .iter()
+                                                        .find(|orig| &orig.msg_id == rid)
+                                                        .map(|orig| orig.body.chars().take(80).collect::<String>())
+                                                });
+                                                (day_sep, reply_snippet, m.clone())
                                             })
                                             .collect();
 
                                         items
                                             .into_iter()
-                                            .map(|(day_sep, msg)| {
+                                            .map(|(day_sep, reply_snippet, msg)| {
                                                 let row_class = if msg.from_me {
                                                     "message-row me"
                                                 } else {
@@ -509,7 +526,10 @@ pub fn ChatPane() -> impl IntoView {
                                                 let msg_id_for_menu = msg.msg_id.clone();
                                                 let msg_id_for_toggle = msg.msg_id.clone();
                                                 let msg_id_for_open = msg.msg_id.clone();
+                                                let group_id_for_del = StoredValue::new(msg.group_id.clone());
+                                                let msg_id_for_del = StoredValue::new(msg.msg_id.clone());
                                                 let body_copy = StoredValue::new(msg.body.clone());
+                                                let msg_for_reply = StoredValue::new(msg.clone());
 
                                                 view! {
                                                     {day_sep.map(|d| view! { <div class="day-separator">{d}</div> })}
@@ -524,6 +544,7 @@ pub fn ChatPane() -> impl IntoView {
                                                         })}
                                                         <div class="message-bubble-line">
                                                             <article class=bubble_class>
+                                                                {reply_snippet.map(|q| view! { <div class="reply-quote">{q}</div> })}
                                                                 <div>{msg.body}</div>
                                                             </article>
                                                             <div
@@ -562,11 +583,47 @@ pub fn ChatPane() -> impl IntoView {
                                                                             class="msg-menu-item"
                                                                             type="button"
                                                                             on:click=move |_| {
+                                                                                group_replying_to.set(Some(msg_for_reply.get_value()));
+                                                                                open_menu_id.set(None);
+                                                                            }
+                                                                        >
+                                                                            {move || state.locale().strings().btn_reply}
+                                                                        </button>
+                                                                        <button
+                                                                            class="msg-menu-item"
+                                                                            type="button"
+                                                                            on:click=move |_| {
                                                                                 ipc::copy_to_clipboard(body_copy.get_value());
                                                                                 open_menu_id.set(None);
                                                                             }
                                                                         >
                                                                             {move || state.locale().strings().btn_copy}
+                                                                        </button>
+                                                                        <button
+                                                                            class="msg-menu-item danger"
+                                                                            type="button"
+                                                                            on:click=move |_| {
+                                                                                let gid = group_id_for_del.get_value();
+                                                                                let mid = msg_id_for_del.get_value();
+                                                                                open_menu_id.set(None);
+                                                                                spawn_local(async move {
+                                                                                    match ipc::delete_group_message(gid, mid.clone()).await {
+                                                                                        Ok(_) => {
+                                                                                            state.group_messages.update(|list| {
+                                                                                                list.retain(|m| m.msg_id != mid);
+                                                                                            });
+                                                                                            group_replying_to.update(|cur| {
+                                                                                                if cur.as_ref().is_some_and(|r| r.msg_id == mid) {
+                                                                                                    *cur = None;
+                                                                                                }
+                                                                                            });
+                                                                                        }
+                                                                                        Err(err) => state.show_error(err),
+                                                                                    }
+                                                                                });
+                                                                            }
+                                                                        >
+                                                                            {move || state.locale().strings().btn_delete_message}
                                                                         </button>
                                                                     </div>
                                                                 </Show>
@@ -595,6 +652,30 @@ pub fn ChatPane() -> impl IntoView {
                             </section>
 
                             <TransferTray />
+
+                            {move || {
+                                let rep = group_replying_to.get()?;
+                                let snippet: String = rep.body.chars().take(80).collect();
+                                Some(view! {
+                                    <div class="reply-preview-bar">
+                                        <span class="reply-preview-text">
+                                            <span class="reply-preview-label">
+                                                {move || state.locale().strings().replying_to_prefix}
+                                            </span>
+                                            " · "
+                                            {snippet}
+                                        </span>
+                                        <button
+                                            class="icon-btn"
+                                            type="button"
+                                            aria-label=move || state.locale().strings().btn_close
+                                            on:click=move |_| group_replying_to.set(None)
+                                        >
+                                            {icon_x()}
+                                        </button>
+                                    </div>
+                                })
+                            }}
 
                             <form
                                 class="composer"
@@ -835,6 +916,8 @@ pub fn ChatPane() -> impl IntoView {
                                     let msg_id_for_menu = msg.msg_id.clone();
                                     let msg_id_for_toggle = msg.msg_id.clone();
                                     let msg_id_for_open = msg.msg_id.clone();
+                                    let peer_id_for_del = StoredValue::new(msg.peer_id.clone());
+                                    let msg_id_for_del = StoredValue::new(msg.msg_id.clone());
                                     let body_copy = StoredValue::new(msg.body.clone());
                                     let msg_for_reply = StoredValue::new(msg.clone());
                                     let time_label = format_time_hhmm(msg.created_at_ms);
@@ -899,6 +982,32 @@ pub fn ChatPane() -> impl IntoView {
                                                                 }
                                                             >
                                                                 {move || state.locale().strings().btn_copy}
+                                                            </button>
+                                                            <button
+                                                                class="msg-menu-item danger"
+                                                                type="button"
+                                                                on:click=move |_| {
+                                                                    let pid = peer_id_for_del.get_value();
+                                                                    let mid = msg_id_for_del.get_value();
+                                                                    open_menu_id.set(None);
+                                                                    spawn_local(async move {
+                                                                        match ipc::delete_message(pid, mid.clone()).await {
+                                                                            Ok(_) => {
+                                                                                state.messages.update(|list| {
+                                                                                    list.retain(|m| m.msg_id != mid);
+                                                                                });
+                                                                                replying_to.update(|cur| {
+                                                                                    if cur.as_ref().is_some_and(|r| r.msg_id == mid) {
+                                                                                        *cur = None;
+                                                                                    }
+                                                                                });
+                                                                            }
+                                                                            Err(err) => state.show_error(err),
+                                                                        }
+                                                                    });
+                                                                }
+                                                            >
+                                                                {move || state.locale().strings().btn_delete_message}
                                                             </button>
                                                         </div>
                                                     </Show>

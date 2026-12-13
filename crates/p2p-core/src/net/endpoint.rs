@@ -146,8 +146,15 @@ impl P2pEndpoint {
     }
 
     /// Updates the optional `UserData` advertised via mDNS/address lookup (e.g. `rp2p:<name>`).
+    /// Truncates safely on a UTF-8 char boundary if needed so `UserData::try_from` never fails.
     pub fn set_user_data(&self, raw: Option<&str>) {
-        let user_data = raw.and_then(|s| UserData::try_from(s.to_owned()).ok());
+        let user_data = raw.and_then(|s| {
+            let mut end = s.len().min(64);
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            UserData::try_from(s[..end].to_owned()).ok()
+        });
         self.endpoint.set_user_data_for_address_lookup(user_data);
     }
 

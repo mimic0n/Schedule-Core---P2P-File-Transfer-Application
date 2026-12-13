@@ -244,6 +244,8 @@ pub struct GroupMessageInfo {
     pub from_me: bool,
     pub hlc: Hlc,
     pub body: String,
+    #[serde(default)]
+    pub reply_to: Option<String>,
     pub created_at_ms: u64,
 }
 

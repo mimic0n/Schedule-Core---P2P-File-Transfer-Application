@@ -988,14 +988,47 @@ pub async fn send_group_message_impl(
     state: &AppState,
     group_id: String,
     body: String,
+    reply_to: Option<String>,
 ) -> Result<String, UiError> {
     let gid = parse_group_id(&group_id)?;
+    let reply_id = match reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_msg_id(raw)?),
+        None => None,
+    };
     let mid = state
         .node()
-        .send_group_message(gid, body)
+        .send_group_message_with_reply(gid, body, reply_id)
         .await
         .map_err(map_core_err)?;
     Ok(to_hex(&mid))
+}
+
+pub async fn delete_message_impl(
+    state: &AppState,
+    peer_id: String,
+    msg_id: String,
+) -> Result<bool, UiError> {
+    let pid = parse_peer_id(&peer_id)?;
+    let mid = parse_msg_id(&msg_id)?;
+    state
+        .node()
+        .delete_message(pid, mid)
+        .await
+        .map_err(map_core_err)
+}
+
+pub async fn delete_group_message_impl(
+    state: &AppState,
+    group_id: String,
+    msg_id: String,
+) -> Result<bool, UiError> {
+    let gid = parse_group_id(&group_id)?;
+    let mid = parse_msg_id(&msg_id)?;
+    state
+        .node()
+        .delete_group_message(gid, mid)
+        .await
+        .map_err(map_core_err)
 }
 
 pub async fn list_group_messages_impl(
@@ -1046,9 +1079,13 @@ pub async fn sync_from_mailbox_impl(state: &AppState) -> Result<usize, UiError> 
 }
 
 pub async fn list_nearby_peers_impl(state: &AppState) -> Result<Vec<NearbyPeerInfo>, UiError> {
+    state.node().list_nearby_peers().await.map_err(map_core_err)
+}
+
+pub async fn rescan_nearby_peers_impl(state: &AppState) -> Result<Vec<NearbyPeerInfo>, UiError> {
     state
         .node()
-        .list_nearby_peers()
+        .rescan_nearby_peers()
         .await
         .map_err(map_core_err)
 }
@@ -1100,8 +1137,27 @@ pub async fn send_group_message(
     state: State<'_, AppState>,
     group_id: String,
     body: String,
+    reply_to: Option<String>,
 ) -> Result<String, UiError> {
-    send_group_message_impl(state.inner(), group_id, body).await
+    send_group_message_impl(state.inner(), group_id, body, reply_to).await
+}
+
+#[tauri::command]
+pub async fn delete_message(
+    state: State<'_, AppState>,
+    peer_id: String,
+    msg_id: String,
+) -> Result<bool, UiError> {
+    delete_message_impl(state.inner(), peer_id, msg_id).await
+}
+
+#[tauri::command]
+pub async fn delete_group_message(
+    state: State<'_, AppState>,
+    group_id: String,
+    msg_id: String,
+) -> Result<bool, UiError> {
+    delete_group_message_impl(state.inner(), group_id, msg_id).await
 }
 
 #[tauri::command]
@@ -1152,6 +1208,13 @@ pub async fn export_diagnostic_logs(state: State<'_, AppState>) -> Result<String
 #[tauri::command]
 pub async fn list_nearby_peers(state: State<'_, AppState>) -> Result<Vec<NearbyPeerInfo>, UiError> {
     list_nearby_peers_impl(state.inner()).await
+}
+
+#[tauri::command]
+pub async fn rescan_nearby_peers(
+    state: State<'_, AppState>,
+) -> Result<Vec<NearbyPeerInfo>, UiError> {
+    rescan_nearby_peers_impl(state.inner()).await
 }
 
 #[tauri::command]

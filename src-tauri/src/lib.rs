@@ -100,11 +100,14 @@ pub fn run() {
             commands::create_group,
             commands::list_groups,
             commands::send_group_message,
+            commands::delete_message,
+            commands::delete_group_message,
             commands::list_group_messages,
             commands::list_linked_devices,
             commands::revoke_device,
             commands::sync_from_mailbox,
             commands::list_nearby_peers,
+            commands::rescan_nearby_peers,
             commands::pair_nearby_peer,
         ]);
 

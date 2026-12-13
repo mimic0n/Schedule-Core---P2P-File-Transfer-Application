@@ -303,6 +303,12 @@ impl Node {
 
         let signing_seed = identity.secret_seed_bytes();
         let endpoint = P2pEndpoint::bind(&identity, config.endpoint).await?;
+        // Subscribe to mDNS IMMEDIATELY after bind (before any SQLite/keyring I/O) so we never
+        // miss initial DiscoveryEvent::Discovered packets from peers already on the LAN.
+        let initial_mdns_stream = match endpoint.mdns() {
+            Some(mdns) => Some(mdns.subscribe().await),
+            None => None,
+        };
         let peer_id = endpoint.peer_id();
         let display_name = Arc::new(RwLock::new(config.display_name));
         let chat = ChatService::new(store.clone(), OutboxConfig::default()).await?;
@@ -390,9 +396,9 @@ impl Node {
         // Spawn periodic untrusted mailbox sync loop (active only when a mailbox is attached)
         tokio::spawn(run_mailbox_sync_loop(Arc::clone(&node.inner)));
 
-        // Spawn mDNS LAN Nearby discovery listener (when mDNS is enabled)
-        if node.inner.endpoint.mdns().is_some() {
-            tokio::spawn(run_mdns_nearby_loop(Arc::clone(&node.inner)));
+        // Spawn mDNS LAN Nearby discovery listener using the early subscription
+        if let Some(stream) = initial_mdns_stream {
+            tokio::spawn(run_mdns_nearby_loop(Arc::clone(&node.inner), stream));
         }
 
         // Spawn incoming QUIC connection accept loop
@@ -460,6 +466,49 @@ impl Node {
     /// Lists discovered peers on the local LAN that are not yet in our contacts.
     pub async fn list_nearby_peers(&self) -> Result<Vec<NearbyPeerInfo>, CoreError> {
         collect_nearby_peers_inner(&self.inner).await
+    }
+
+    /// Actively rescans the local LAN via a fresh non-advertising mDNS query (~1.5s) and
+    /// re-announces our own `rp2p:<name>` user data, bypassing `iroh-mdns-address-lookup`'s
+    /// cache suppression for peers that were already running before startup.
+    pub async fn rescan_nearby_peers(&self) -> Result<Vec<NearbyPeerInfo>, CoreError> {
+        if !self.inner.lan_nearby_enabled.load(Ordering::Relaxed)
+            || self.inner.endpoint.mdns().is_none()
+        {
+            return collect_nearby_peers_inner(&self.inner).await;
+        }
+
+        // Re-announce ourselves so peers on the LAN also discover/refresh us.
+        let name = self.inner.display_name.read().await.clone();
+        self.inner
+            .endpoint
+            .set_user_data(Some(&format!("rp2p:{name}")));
+
+        if let Ok(scanner) = iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+            .advertise(false)
+            .build(self.inner.endpoint.inner().id())
+        {
+            let mut stream = scanner.subscribe().await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1600);
+            loop {
+                tokio::select! {
+                    _ = self.inner.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    ev_opt = stream.next() => {
+                        let Some(ev) = ev_opt else { break; };
+                        process_mdns_discovery_event(&self.inner, ev).await;
+                    }
+                }
+            }
+        }
+
+        let list = collect_nearby_peers_inner(&self.inner).await?;
+        let _ = self
+            .inner
+            .node_event_tx
+            .send(NodeEvent::NearbyPeersChanged(list.clone()))
+            .await;
+        Ok(list)
     }
 
     /// Seeds a nearby peer hint (used by deterministic local tests without multicast).
@@ -1506,11 +1555,22 @@ impl Node {
         group_id: GroupId,
         body: String,
     ) -> Result<MsgId, CoreError> {
+        self.send_group_message_with_reply(group_id, body, None)
+            .await
+    }
+
+    /// Sends an offline-first E2EE group message with an optional `reply_to` reference.
+    pub async fn send_group_message_with_reply(
+        &self,
+        group_id: GroupId,
+        body: String,
+        reply_to: Option<MsgId>,
+    ) -> Result<MsgId, CoreError> {
         let hlc = shared::hlc::Hlc::new(now_unix_ms(), 0);
         let (rec, _group_env, payloads) = self
             .inner
             .group_sync
-            .prepare_group_message_payloads(group_id, body, hlc)
+            .prepare_group_message_payloads(group_id, body, reply_to, hlc)
             .await?;
         for (member_id, inner_msg) in payloads {
             deliver_inner_e2ee_inner(&self.inner, member_id, inner_msg).await?;
@@ -1521,6 +1581,24 @@ impl Node {
             .send(NodeEvent::GroupMessageReceived(rec.clone()))
             .await;
         Ok(rec.msg_id)
+    }
+
+    /// Deletes a direct chat message locally (and removes any pending outbox entry).
+    pub async fn delete_message(&self, peer_id: PeerId, msg_id: MsgId) -> Result<bool, CoreError> {
+        Ok(self.inner.store.delete_message(peer_id, msg_id).await?)
+    }
+
+    /// Deletes a group chat message locally.
+    pub async fn delete_group_message(
+        &self,
+        group_id: GroupId,
+        msg_id: MsgId,
+    ) -> Result<bool, CoreError> {
+        Ok(self
+            .inner
+            .store
+            .delete_group_message(group_id, msg_id)
+            .await?)
     }
 
     /// Lists all persisted group conversations.
@@ -2853,7 +2931,11 @@ async fn run_accept_loop(inner: Arc<NodeInner>) {
                 .await
                 .unwrap_or(false);
             let lan_nearby_allowed = inner_clone.lan_nearby_enabled.load(Ordering::Relaxed)
-                && inner_clone.nearby_peers.lock().await.contains_key(&remote_peer);
+                && inner_clone
+                    .nearby_peers
+                    .lock()
+                    .await
+                    .contains_key(&remote_peer);
 
             if !pairing_active && !lan_nearby_allowed {
                 tracing::warn!(
@@ -3081,52 +3163,55 @@ async fn emit_nearby_peers_inner(inner: &NodeInner) {
     }
 }
 
-async fn run_mdns_nearby_loop(inner: Arc<NodeInner>) {
-    let Some(mdns) = inner.endpoint.mdns().cloned() else {
-        return;
-    };
-    let mut stream = mdns.subscribe().await;
+async fn process_mdns_discovery_event(inner: &NodeInner, ev: DiscoveryEvent) {
+    match ev {
+        DiscoveryEvent::Discovered { endpoint_info, .. } => {
+            let peer_id = endpoint_id_to_peer_id(endpoint_info.endpoint_id);
+            if peer_id == inner.peer_id {
+                return;
+            }
+            let raw_user_data = endpoint_info
+                .data
+                .user_data()
+                .map(|u| u.as_ref().to_owned());
+            let Some(raw) = raw_user_data else {
+                return;
+            };
+            let Some(name_part) = raw.strip_prefix("rp2p:") else {
+                return;
+            };
+            let display_name = sanitize_display_name(name_part);
+            let addr = EndpointAddr::from_parts(
+                endpoint_info.endpoint_id,
+                endpoint_info.data.addrs().cloned(),
+            );
+            inner
+                .nearby_peers
+                .lock()
+                .await
+                .insert(peer_id, (display_name, addr));
+            emit_nearby_peers_inner(inner).await;
+        }
+        DiscoveryEvent::Expired { endpoint_id } => {
+            let peer_id = endpoint_id_to_peer_id(endpoint_id);
+            if inner.nearby_peers.lock().await.remove(&peer_id).is_some() {
+                emit_nearby_peers_inner(inner).await;
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn run_mdns_nearby_loop<S>(inner: Arc<NodeInner>, mut stream: S)
+where
+    S: tokio_stream::Stream<Item = DiscoveryEvent> + Unpin,
+{
     loop {
         tokio::select! {
             _ = inner.shutdown.cancelled() => return,
             ev_opt = stream.next() => {
                 let Some(ev) = ev_opt else { return; };
-                match ev {
-                    DiscoveryEvent::Discovered { endpoint_info, .. } => {
-                        let peer_id = endpoint_id_to_peer_id(endpoint_info.endpoint_id);
-                        if peer_id == inner.peer_id {
-                            continue;
-                        }
-                        let raw_user_data = endpoint_info
-                            .data
-                            .user_data()
-                            .map(|u| u.as_ref().to_owned());
-                        let Some(raw) = raw_user_data else {
-                            continue;
-                        };
-                        let Some(name_part) = raw.strip_prefix("rp2p:") else {
-                            continue;
-                        };
-                        let display_name = sanitize_display_name(name_part);
-                        let addr = EndpointAddr::from_parts(
-                            endpoint_info.endpoint_id,
-                            endpoint_info.data.addrs().cloned(),
-                        );
-                        inner
-                            .nearby_peers
-                            .lock()
-                            .await
-                            .insert(peer_id, (display_name, addr));
-                        emit_nearby_peers_inner(&inner).await;
-                    }
-                    DiscoveryEvent::Expired { endpoint_id } => {
-                        let peer_id = endpoint_id_to_peer_id(endpoint_id);
-                        if inner.nearby_peers.lock().await.remove(&peer_id).is_some() {
-                            emit_nearby_peers_inner(&inner).await;
-                        }
-                    }
-                    _ => {}
-                }
+                process_mdns_discovery_event(&inner, ev).await;
             }
         }
     }
