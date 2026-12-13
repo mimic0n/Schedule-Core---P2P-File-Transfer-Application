@@ -6,6 +6,7 @@ use leptos::prelude::*;
 use shared::ui_types::TransferState;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::components::icons::icon_chevron_down;
 use crate::format::{format_bytes, format_eta, format_speed, progress_percent};
 use crate::ipc;
 use crate::state::AppUiState;
@@ -22,6 +23,7 @@ fn transfer_state_class(state: TransferState) -> &'static str {
 #[component]
 pub fn TransferTray() -> impl IntoView {
     let state = expect_context::<AppUiState>();
+    let expanded = RwSignal::new(true);
 
     let visible_transfers = Memo::new(move |_| {
         let selected = state.selected_peer.get();
@@ -34,13 +36,39 @@ pub fn TransferTray() -> impl IntoView {
 
     view! {
         <Show when=move || !visible_transfers.get().is_empty()>
-            <section class="transfer-tray" aria-label="File Transfers">
-                <div class="transfer-tray-header">
-                    <span class="transfer-tray-title">
-                        {move || state.locale().strings().transfers_heading}
+            <section
+                class=move || {
+                    if expanded.get() {
+                        "transfer-tray"
+                    } else {
+                        "transfer-tray collapsed"
+                    }
+                }
+                aria-label="File Transfers"
+            >
+                <button
+                    type="button"
+                    class="transfer-tray-header"
+                    aria-expanded=move || if expanded.get() { "true" } else { "false" }
+                    on:click=move |_| expanded.update(|v| *v = !*v)
+                >
+                    <span class="transfer-tray-title-wrap">
+                        <span class=move || {
+                            if expanded.get() {
+                                "transfer-tray-chevron"
+                            } else {
+                                "transfer-tray-chevron collapsed"
+                            }
+                        }>
+                            {icon_chevron_down()}
+                        </span>
+                        <span class="transfer-tray-title">
+                            {move || state.locale().strings().transfers_heading}
+                        </span>
                     </span>
                     <span class="meta-quiet">{move || visible_transfers.get().len()}</span>
-                </div>
+                </button>
+                <Show when=move || expanded.get()>
                 <div class="transfer-list">
                     <For
                         each=move || visible_transfers.get()
@@ -232,6 +260,7 @@ pub fn TransferTray() -> impl IntoView {
                         }
                     />
                 </div>
+                </Show>
             </section>
         </Show>
     }
